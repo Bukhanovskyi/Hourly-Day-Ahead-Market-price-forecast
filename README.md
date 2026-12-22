@@ -84,14 +84,6 @@ Effect, 1-day MAE in UAH/MWh, whole years (2026: January – November), gain ove
 └── prices.csv                 # hourly DAM prices
 ```
 
-**Run:** Python 3.11, CPU only.
-
-```bash
-pip install darts torch pytorch-lightning xgboost scikit-learn statsmodels prophet hyperopt tqdm matplotlib jupyter
-```
-
-Run `DAM_price_forecast.ipynb`, then `2026_testing.ipynb`. To update, add new rows to `prices.csv` and rerun the second notebook. It extends the backtest and forecasts the day after the last date.
-
 ## Limitations and next steps
 
 - **Price history only:** weather, solar output and outages are not used.
