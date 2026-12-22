@@ -109,5 +109,4 @@ In 2026, gain over naive 24 by month: final model → + rule 2 → + rule 3 (day
 ## Limitations and next steps
 
 - **Price history only:** weather, solar output and outages are not used.
-- **Faster reaction to shocks:** rule 3 waits for four bad weeks. Outage schedules (information about tomorrow) could help as a model feature.
 - **Midday hours:** a two-stage model (probability of a near-zero price + regression) could replace the simple /3 rule.
