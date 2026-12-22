@@ -1,0 +1,56 @@
+{
+ "model_name": "Ensemble: median of 3 (naive 24 + XGBoost + LSTM)",
+ "members": {
+  "naive24": {
+   "kind": "naive",
+   "col": "naive24"
+  },
+  "xgb": {
+   "kind": "xgb",
+   "col": "xgb",
+   "params": {
+    "n_estimators": 300,
+    "learning_rate": 0.05,
+    "max_depth": 6,
+    "min_child_weight": 50,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+    "reg_lambda": 10
+   }
+  },
+  "lstm": {
+   "kind": "lstm",
+   "col": "lstm",
+   "hidden": 64,
+   "hmax": 168,
+   "lookback": 168,
+   "seed": 42,
+   "epochs": 40,
+   "lr": 0.001,
+   "patience": 6,
+   "batch": 128,
+   "ft_epochs": 3,
+   "ft_lr": 0.0003,
+   "stride_train": 3,
+   "min_origin": 336,
+   "stop_months": 2,
+   "refit": "month"
+  }
+ },
+ "combine": "median",
+ "n_day_lags": 14,
+ "n_week_lags": 3,
+ "h_max": 168,
+ "low_price": 100.0,
+ "divisor": 3,
+ "backtests": {
+  "2024": "predictions/prevday_rule/validation_2024_{slug}.csv.gz",
+  "2025": "predictions/prevday_rule/test_2025_{slug}.csv.gz"
+ },
+ "data": {
+  "path": "prices.csv",
+  "target": "DAM price",
+  "date_col": "Date",
+  "hour_col": "Start hour"
+ }
+}
