@@ -11,16 +11,18 @@ The project is a time-series study:
 
 ## Market context
 
-Russian attacks on Ukraine's energy system shape the prices:
-- **Winter 2025 – 2026:** massive strikes, a state of emergency in the power system, outages and record imports. The DAM price rose above 10 000 UAH/MWh in several weeks of January and February.
-- **Spring and summer 2026:** fewer attacks and a lot of solar generation, so lower prices and many near-zero midday hours.
-- **Autumn 2026:** a new wave of attacks, and electricity exports stopped in November.
+Russian attacks on Ukraine's energy system shape the prices. 2026 (January – November) compared with 2025:
+- **Prices rose by 22 %:** the mean was 6 441 against 5 292 UAH/MWh.
+- **Much more volatile:** the coefficient of variation was 67 % against 59 %.
+- **Near-zero hours more than doubled:** 6.6 % of all hours, against 2.6 %.
 
-These shocks move the price level in ways the price history cannot anticipate, so the model loses most in the attack months.
+The heavy attack waves of winter 2025 – 2026 and autumn 2026 pushed the monthly mean price to **8 253 (January), 9 786 (February) and 9 050 UAH/MWh (November)**, the highest of the whole series.
+
+"Yesterday" became a much worse guess: the error of naive 24 rose from 951 to 1 652 UAH/MWh (+74 %). These shocks move the price level in ways the price history cannot anticipate.
 
 ## Results (1 day ahead)
 
-**Final model:** the median of naive 24 ("same hour yesterday"), XGBoost on lag features and a direct LSTM, plus three forecast rules (below).
+**Final model:** the median of naive 24 ("same hour yesterday"), XGBoost on lag features and a direct LSTM, plus forecast rules (below).
 
 **Main measure:** the gain over naive 24, `1 − MAE(model) / MAE(naive 24)`. Both forecasts face the same market, so the gain can be compared across years.
 
@@ -32,30 +34,50 @@ These shocks move the price level in ways the price history cannot anticipate, s
 | XGBoost | 815 (−7.4 %) | 940 (+0.6 %) | 1 696 (−2.7 %) |
 | LSTM | 812 (−7.0 %) | 956 (−1.1 %) | 1 790 (−8.4 %) |
 | Ensemble (median) | 720 (+5.2 %) | 880 (+6.9 %) | 1 635 (+1.0 %) |
-| **Ensemble + rule 1 (final)** | **718 (+5.4 %)** | **873 (+7.7 %)** | **1 627 (+1.5 %)** |
+| **Ensemble + rule 1 (final model)** | **718 (+5.4 %)** | **873 (+7.7 %)** | **1 627 (+1.5 %)** |
 
 - **Single models rarely beat "yesterday" at 1 day,** but their median does in every year.
 - **The gain held from validation to test,** so it is not an artefact of tuning.
-- **2026 is much harder:** naive 24's error rose by 75 %. The model loses in the attack months: January −11 %, February −13 % and November −2 %.
+- **In 2026 the gain shrank to 1.5 %.** The model loses in the months of extreme prices: January −11.1 %, February −12.6 %, October −4.6 % and November −2.3 %.
 
 ## Forecast rules
 
 Three simple rules fix the model's weak spots. Each uses only data known at 00:00 and changes only the next 24 hours.
 
-1. **Near-zero hours (/3):** if an hour's price yesterday was below 100 UAH/MWh, today's forecast for that hour is divided by 3. The ensemble over-forecasts after sunny days with near-zero midday prices. The divisor was chosen on 2024 and tested on 2025, and the rule lowers the error on these hours by about 14 %.
-2. **Evening on naive 24 (19 – 23 h):** at these hours the model loses to "yesterday" in every year, so the forecast is yesterday's price.
-3. **Switch after a bad month:** if over the last 28 days the forecast was worse than naive 24, the whole next day is forecast with naive 24. It turns on only in extreme periods (almost never in 2024 – 2025).
+**Rule 1 — near-zero hours (/3).** If an hour's price yesterday was below 100 UAH/MWh, today's forecast for that hour is divided by 3. After sunny days with near-zero midday prices, the ensemble still forecasts thousands. The divisor was chosen on 2024 and tested on 2025.
 
-Effect, 1-day MAE in UAH/MWh, whole years (2026: January – November), gain over naive 24 in brackets:
+| | 2024 | 2025 | 2026 |
+|---|---|---|---|
+| Flagged hours (1 day ahead) | 92 (1.1 %) | 229 (2.9 %) | 532 (6.6 %) |
+| MAE on flagged hours, without → with the rule | 872 → 734 | 885 → 618 | 795 → 683 |
+| Overall 1-day MAE lower by | 0.2 % | 0.9 % | 0.5 % |
+
+**Rule 2 — evening on naive 24 (19 – 23 h).** At these hours the model loses to "yesterday" in every year: −1 to −29 % per hour in 2024, −2 to −6 % at 19 – 22 h in 2025, and −1 to −9 % in 2026. So the forecast for these hours is yesterday's price.
+
+**Rule 3 — switch after a bad month.** If over the last 28 days the forecast (after rules 1 – 2) was worse than naive 24 by more than 5 %, the whole next day is forecast with naive 24. The window and margin were chosen as the best mean 1-day gain over 2025 and 2026. The switch was on for 0.3 % of the days in 2024, never in 2025, and for 18.3 % of the days in 2026.
+
+**Effect of the rules**, 1-day MAE in UAH/MWh, whole years (2026: January – November), gain over naive 24 in brackets:
 
 | Forecast | 2024 | 2025 | 2026 |
 |---|---|---|---|
-| Final model (with rule 1) | 711 (+5.4 %) | 892 (+6.2 %) | 1 610 (+2.5 %) |
-| + rule 2 | 702 (+6.6 %) | 885 (+7.0 %) | 1 596 (+3.4 %) |
-| **+ rule 3** | **705 (+6.3 %)** | **886 (+6.8 %)** | **1 561 (+5.5 %)** |
+| Final model (with rule 1) | 714 (+5.1 %) | 890 (+6.4 %) | 1 627 (+1.5 %) |
+| + rule 2 | 705 (+6.2 %) | 882 (+7.2 %) | 1 610 (+2.5 %) |
+| **+ rule 3** | **707 (+6.0 %)** | **882 (+7.2 %)** | **1 580 (+4.3 %)** |
+
+In 2026, gain over naive 24 by month: final model → + rule 2 → + rule 3 (days on naive 24):
+
+| 2026 | Final model | + rule 2 | + rule 3 |
+|---|---|---|---|
+| January | −11.1 % | −6.6 % | −4.3 % (8 days) |
+| February | −12.6 % | −11.7 % | 0.0 % (28 days) |
+| March | +6.1 % | +5.1 % | +9.3 % (14 days) |
+| November | −2.3 % | +3.0 % | +0.1 % (11 days) |
 
 - **Rule 2** adds about 1 point in every year.
-- **Rule 3** repairs February 2026 (from −14 % to 0 %) but reacts only after four bad weeks.
+- **Rule 3:**
+  - It almost triples the 2026 gain, from 1.5 % to 4.3 % with both rules, and repairs February.
+  - It costs 0.2 points in 2024 and nothing in 2025.
+  - It reacts only after four bad weeks, so January is repaired only partly.
 - **Caveat:** rules 2 and 3 were chosen with 2026 data, so 2027 is their honest test.
 
 ## Approach
@@ -87,5 +109,5 @@ Effect, 1-day MAE in UAH/MWh, whole years (2026: January – November), gain ove
 ## Limitations and next steps
 
 - **Price history only:** weather, solar output and outages are not used.
-- **Faster reaction to shocks:** a faster trigger based on the price level was tested and did not help, because a one-day jump is often a spike, not a new level. Outage schedules (information about tomorrow) could help as a model feature (not tested yet).
+- **Faster reaction to shocks:** rule 3 waits for four bad weeks. Outage schedules (information about tomorrow) could help as a model feature.
 - **Midday hours:** a two-stage model (probability of a near-zero price + regression) could replace the simple /3 rule.
