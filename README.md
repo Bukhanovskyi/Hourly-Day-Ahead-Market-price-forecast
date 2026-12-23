@@ -9,6 +9,16 @@ The project is a time-series study:
 - an honest walk-forward evaluation;
 - a test of the frozen model on 2026, a year in which the market changed under wartime conditions.
 
+## Repository
+
+```
+├── DAM_price_forecast.ipynb   # analysis, models, tuning, test 2025, saving the final model
+├── 2026_testing.ipynb         # the frozen model on 2026, forecast rules, next-day forecast
+├── func.py                    # functions used by both notebooks
+├── final_config.json          # the frozen final model
+└── prices.csv                 # hourly DAM prices
+```
+
 ## Market context
 
 Russian attacks on Ukraine's energy system shape the prices. 2026 (January – November) compared with 2025:
@@ -95,16 +105,6 @@ In 2026, gain over naive 24 by month: final model → + rule 2 → + rule 3 (day
   - XGBoost is tuned with random search and Hyperopt (time-ordered splits);
   - a change is kept only if it improves the model by more than 1 %. None passed.
 - **Test on 2025:** the frozen model. **2026** is tested in a separate notebook, which first reproduces the 2024 – 2025 backtests exactly.
-
-## Repository
-
-```
-├── DAM_price_forecast.ipynb   # analysis, models, tuning, test 2025, saving the final model
-├── 2026_testing.ipynb         # the frozen model on 2026, forecast rules, next-day forecast
-├── func.py                    # functions used by both notebooks
-├── final_config.json          # the frozen final model
-└── prices.csv                 # hourly DAM prices
-```
 
 ## Limitations and next steps
 
