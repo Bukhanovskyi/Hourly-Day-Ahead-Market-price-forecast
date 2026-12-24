@@ -1,5 +1,5 @@
-"""Functions and classes of DAM_price_forecast.ipynb (hourly DAM price forecast, Ukraine).
-The notebook and 2026_testing.ipynb import them with `from func import *`.
+"""Functions and classes of the DAM price forecast project (hourly DAM price forecast, Ukraine).
+The notebooks 1_data_and_eda, 2_models_validation, 3_tuning_and_test and 4_2026_testing import them with `from func import *`.
 Every function gets its data as parameters; none of them reads variables of a notebook."""
 import warnings
 warnings.filterwarnings("ignore")
@@ -53,80 +53,14 @@ NON_FEATURES = ("origin", "target_ts", "level", "y_true", "y_ratio")
 # ====================================================================================================
 
 def zoom(dec, title, start=None, end=None):
-    """
-    Plot the four components of a time-series decomposition
-    for a selected time window.
-
-    Parameters
-    ----------
-    dec : statsmodels.tsa.seasonal.DecomposeResult
-        Result of a time-series decomposition, for example from
-        seasonal_decompose(). Contains observed, trend, seasonal
-        and residual components.
-
-    title : str
-        Overall title displayed above the four subplots.
-
-    start : str or pandas.Timestamp, default=None
-        Start date of the plotting window.
-        If None, uses the first timestamp in the original series.
-
-    end : str or pandas.Timestamp, default=None
-        End date of the plotting window.
-        If None, displays 21 days (3 weeks) from the start date.
-
-    Returns
-    -------
-    None
-        Displays four vertically stacked time-series plots.
-
-    Notes
-    -----
-    The four components are:
-    - Observed: Original time series.
-    - Trend: Underlying long-term direction.
-    - Seasonal: Repeating patterns over time.
-    - Residual: Remaining variation not explained by trend or seasonality.
-
-    All plots share the same x-axis to facilitate comparison.
-    """
-
-    # Determine the beginning of the plotting window.
-    # If no start date is provided, use the first timestamp in the data.
+    """The 4 parts of a decomposition for a short window (default: the first 3 weeks)."""
     start = dec.observed.index[0] if start is None else pd.Timestamp(start)
-
-    # Determine the end of the plotting window.
-    # If no end date is provided, show 21 days (3 weeks) from the start date.
     end = start + pd.Timedelta(days=21) if end is None else pd.Timestamp(end)
-
-    # Create four vertically stacked subplots sharing the same x-axis (time).
     fig, axes = plt.subplots(4, 1, figsize=(14, 9), sharex=True)
-
-    # Iterate over the four components of the time-series decomposition:
-    # observed = original time series
-    # trend    = underlying long-term direction
-    # seasonal = repeating patterns (e.g. daily or weekly cycles)
-    # residual = remaining variation not explained by trend or seasonality
-    for ax, (name, comp) in zip(
-        axes,
-        [
-            ("observed", dec.observed),
-            ("trend", dec.trend),
-            ("seasonal", dec.seasonal),
-            ("residual", dec.resid)
-        ]
-    ):
-        # Select observations within the specified date range and plot them.
-        comp.loc[start:end].plot(ax=ax)
-
-        # Label the y-axis with the name of the decomposition component.
-        ax.set_ylabel(name)
-
-    # Add an overall title to the figure, positioned near the top.
-    fig.suptitle(title, y=0.92)
-
-    # Display the completed figure.
-    plt.show()
+    for ax, (name, comp) in zip(axes, [("observed", dec.observed), ("trend", dec.trend),
+                                       ("seasonal", dec.seasonal), ("residual", dec.resid)]):
+        comp.loc[start:end].plot(ax=ax); ax.set_ylabel(name)
+    fig.suptitle(title, y=0.92); plt.show()
 
 
 # ====================================================================================================
@@ -134,176 +68,30 @@ def zoom(dec, title, start=None, end=None):
 # ====================================================================================================
 
 def stationarity_report(s, name, maxlag=48, alpha=0.05):
-    """
-    Test whether a time series is stationary using ADF and KPSS tests.
-
-    Parameters
-    ----------
-    s : pandas.Series
-        Input time series to test. Missing values are removed.
-
-    name : str
-        Descriptive name of the series, included in the output dictionary.
-
-    maxlag : int, default=48
-        Maximum number of lagged differences considered by the ADF test.
-        The actual lag order is automatically selected using AIC.
-
-    alpha : float, default=0.05
-        Significance level used to interpret both statistical tests.
-        A p-value below alpha indicates rejection of the null hypothesis.
-
-    Returns
-    -------
-    dict
-        Dictionary containing:
-        - series: Name of the tested series.
-        - ADF p: P-value of the Augmented Dickey-Fuller test.
-        - KPSS p (capped 0.01-0.1): P-value of the KPSS test.
-        - verdict: Combined stationarity assessment.
-
-    Notes
-    -----
-    ADF (Augmented Dickey-Fuller) test:
-        H0: The series has a unit root (non-stationary).
-        H1: The series is stationary.
-
-    KPSS (Kwiatkowski-Phillips-Schmidt-Shin) test:
-        H0: The series is stationary around a constant.
-        H1: The series is non-stationary.
-
-    Interpretation:
-        ADF rejects H0 and KPSS fails to reject H0:
-            Stationary.
-
-        ADF fails to reject H0 and KPSS rejects H0:
-            Non-stationary.
-
-        Otherwise:
-            Mixed results; further investigation is needed.
-
-    Note that KPSS p-values are table-based and capped at 0.01-0.10
-    in the standard statsmodels implementation.
-    """
-
-    # Remove missing values before performing statistical tests.
+    """ADF (H0: unit root) and KPSS (H0: stationary) for one series."""
     s = s.dropna()
-
-    # ADF (Augmented Dickey-Fuller) test:
-    # H0: The series has a unit root (is non-stationary).
-    # H1: The series is stationary.
-    # autolag="AIC" automatically selects the number of lagged
-    # differences using the Akaike Information Criterion (AIC).
     adf_p = adfuller(s, maxlag=maxlag, autolag="AIC")[1]
-
-    # KPSS (Kwiatkowski-Phillips-Schmidt-Shin) test:
-    # H0: The series is stationary around a constant (level-stationary).
-    # H1: The series is non-stationary (has a unit root or stochastic trend).
     with warnings.catch_warnings():
-        # Suppress warnings
-        warnings.simplefilter("ignore")
-
-        # regression="c": test for stationarity around a constant.
-        # nlags="auto": automatically select the number of lags
-        # used to estimate the long-run variance.
+        warnings.simplefilter("ignore")      # KPSS p-value is capped to the 0.01 - 0.10 table range
         kpss_p = kpss(s, regression="c", nlags="auto")[1]
+    return {"series": name,
+            "ADF p": adf_p,
+            "KPSS p (capped 0.01-0.1)": kpss_p,
+            "verdict": "stationary" if (adf_p < alpha and kpss_p >= alpha)
+                       else "non-stationary" if (adf_p >= alpha and kpss_p < alpha)
+                       else "mixed / check"}
 
-    # Combine the results of both tests into one verdict.
-    return {
-        "series": name,
-        "ADF p": adf_p,
-        "KPSS p (capped 0.01-0.1)": kpss_p,
-
-        # Interpret both p-values using the chosen significance level.
-        "verdict": (
-            "stationary" if (adf_p < alpha and kpss_p >= alpha)
-            else "non-stationary" if (adf_p >= alpha and kpss_p < alpha)
-            else "mixed / check"
-        )
-    }
-
-# -----------------------------------------------------------------------------------------------------
 
 def acf_pacf(s, title, lags=24 * 8, period=24):
-    """
-    Plot the Autocorrelation Function (ACF) and Partial Autocorrelation
-    Function (PACF) side by side, with red reference lines at seasonal intervals.
-
-    Parameters
-    ----------
-    s : pandas.Series
-        Input time series. Missing values are removed before plotting.
-
-    title : str
-        Descriptive title used in both plots.
-
-    lags : int, default=192
-        Maximum number of lags to display.
-        Default is 192 (8 days for hourly data).
-
-    period : int, default=24
-        Seasonal period used to draw vertical red reference lines.
-        For hourly data, 24 represents one day.
-
-    Returns
-    -------
-    None
-        Displays the ACF and PACF plots.
-
-    Notes
-    -----
-    - ACF measures correlation between observations and their lagged values.
-    - PACF measures direct correlation after accounting for intermediate lags.
-    - PACF uses the Yule-Walker method with MLE adjustment (method="ywm").
-    - Red lines mark multiples of the specified seasonal period.
-    """
-
-    # Remove missing values to ensure the autocorrelation calculations work.
+    """ACF and PACF side by side; a red line at every multiple of `period`."""
     s = s.dropna()
-
-    # Create two plots side by side:
     fig, axes = plt.subplots(1, 2, figsize=(15, 4))
-
-    # ACF (Autocorrelation Function):
-    # Measures the correlation between the series and its past values
-    # at different lags.    
-    plot_acf(
-        s,
-        lags=lags,
-        ax=axes[0],
-        zero=False,      # zero=False excludes lag 0, which is always equal to 1.
-        auto_ylims=True  # auto_ylims=True automatically adjusts the y-axis limits.
-    )
-
-    # PACF (Partial Autocorrelation Function):
-    # Measures the direct correlation between the series and a specific
-    # lag, after removing the effects of all intermediate lags.
-    # Useful for identifying potential autoregressive (AR) orders.
-    plot_pacf(
-        s,
-        lags=lags,
-        ax=axes[1],
-        zero=False,
-        method="ywm",      # method="ywm" uses the Yule-Walker method with MLE adjustment
-        auto_ylims=True
-    )
-
-    # Add descriptive titles to both plots.
-    axes[0].set_title(f"ACF — {title}")
-    axes[1].set_title(f"PACF — {title}")
-
-    # Add vertical red reference lines at multiples of the seasonal period.
-    # For period=24, lines appear at lags 24, 48, 72, 96, etc.
-    # These help identify possible daily seasonal patterns.
+    plot_acf(s,  lags=lags, ax=axes[0], zero=False, auto_ylims=True)
+    plot_pacf(s, lags=lags, ax=axes[1], zero=False, method="ywm", auto_ylims=True)
+    axes[0].set_title(f"ACF — {title}"); axes[1].set_title(f"PACF — {title}")
     for ax in axes:
-        for k in range(period, lags + 1, period):
-            ax.axvline(k, color="red", alpha=0.15)
-
-    # Automatically adjust spacing to prevent labels and titles overlapping.
-    plt.tight_layout()
-
-    # Display the completed ACF and PACF plots.
-    plt.show()
+        for k in range(period, lags + 1, period): ax.axvline(k, color="red", alpha=0.15)
+    plt.tight_layout(); plt.show()
 
 
 # ====================================================================================================
@@ -344,8 +132,7 @@ class Setup:
     def origins(self):      # all forecast origins (some are dropped later for long horizons)
         return pd.date_range(self.start, self.end.normalize(), freq=f"{self.stride}h")
 
-# -----------------------------------------------------------------------------------------------------
-        
+
 def add_model(models, name, run, spec=None, setup=None, stage="before_tuning"):
     """Remember how a model is made: run(setup, stage) computes its backtest. The test year (Step 9) calls the same
     function, so validation and test use exactly the same models. `spec` = its settings for the final forecast
@@ -448,17 +235,6 @@ def plot_lead_time(setup, names, hname="7 days", stage="before_tuning", title=No
     ax.set_title(title or f"MAE vs lead time, {hname} forecasts ({stage})"); ax.legend(fontsize=7); plt.show()
 
 
-def plot_forecast_week(setup, names, origin, hname="7 days", stage="before_tuning", labels=None, bold=(), title=None):
-    """One forecast (issued at `origin`) of several models against the actual prices."""
-    origin, labels = pd.Timestamp(origin), labels or {}
-    fig, ax = plt.subplots(figsize=(14, 4.5))
-    for k, name in enumerate(names):
-        d = setup.pred_store[(stage, name, hname)]; d = d[d["origin"] == origin]
-        if k == 0: ax.plot(d["timestamp"], d["y_true"], color="black", lw=2, label="actual")
-        ax.plot(d["timestamp"], d["y_pred"], lw=2 if name in bold else 1.2, label=labels.get(name, name))
-    ax.set_title(title or f"{hname} forecast issued {origin:%Y-%m-%d} 00:00"); ax.legend(fontsize=8); plt.show()
-
-
 # ====================================================================================================
 # Step 5 — Statistical models
 # ====================================================================================================
@@ -558,80 +334,11 @@ def feature_names(ft, non_features=NON_FEATURES):
 
 
 def add_features(setup, n_day_lags=14, n_week_lags=3):
-    """
-    Generate a feature table for all daily forecast origins in a dataset
-    and store the resulting features in the setup object.
-
-    Parameters
-    ----------
-    setup : object
-        Dataset configuration object containing:
-        - y: Original target time series (pandas.Series).
-        - end: Last date to include as a forecast origin.
-        - h_max: Maximum forecast horizon in time steps.
-
-        The function adds two attributes:
-        - ft: Generated feature table.
-        - features: List of model input feature column names.
-
-    n_day_lags : int, default=14
-        Number of previous daily lag values to include as features.
-        For example, 14 means using values from the previous 14 days.
-
-    n_week_lags : int, default=3
-        Number of previous weekly lag values to include as features.
-        For example, 3 means using values from the previous 3 weeks.
-
-    Returns
-    -------
-    object
-        The modified setup object containing:
-        - setup.ft: Complete feature table.
-        - setup.features: Names of the model input features.
-
-    Notes
-    -----
-    - The first forecast origin is determined by min_history(),
-      ensuring sufficient historical data for the requested lags.
-    - Forecast origins are generated at daily intervals.
-    - Only origins between the first valid origin and setup.end
-      are included.
-    - build_feature_table() constructs the actual feature matrix
-      for every origin and forecast horizon.
-    """
-
-    # Determine the earliest valid forecast origin.
-    # min_history() calculates how much historical data is required
-    # to construct the requested daily and weekly lag features.
-    first = setup.y.index[
-        min_history(n_day_lags, n_week_lags)
-    ].ceil("D")                                            # ceil("D") rounds the resulting timestamp up to the next midnight
-
-    # Generate daily forecast origins from the first valid origin
-    # through the final allowed date (setup.end). 
-    origins = pd.date_range(
-        first,
-        setup.end.normalize(),
-        freq="D"                           # freq="D" means one forecast origin per calendar day.
-    )
-
-    # Build the complete feature table.
-    # For every forecast origin, generate features for all forecast
-    # steps up to setup.h_max.
-    # The function also receives the requested daily and weekly lags.
-    setup.ft = build_feature_table(
-        setup.y,
-        origins,
-        setup.h_max,
-        n_day_lags,
-        n_week_lags
-    )
-
-    # Identify the columns that should be used as model input features.
-    # This typically excludes metadata and target-related columns.
+    """Build the feature table for every day of setup.y (from the first day with enough history) and store it in the setup."""
+    first = setup.y.index[min_history(n_day_lags, n_week_lags)].ceil("D")
+    origins = pd.date_range(first, setup.end.normalize(), freq="D")
+    setup.ft = build_feature_table(setup.y, origins, setup.h_max, n_day_lags, n_week_lags)
     setup.features = feature_names(setup.ft)
-
-    # Return the modified setup object
     return setup
 
 
@@ -823,60 +530,8 @@ def backtest_lstm(setup, spec, stage="before_tuning", names=("LSTM direct (no re
 
 
 def mae_by_hour(setup, name, hname="1 day", stage="before_tuning"):
-    """
-    Calculate the Mean Absolute Error (MAE) separately for each hour
-    of the day using stored forecast predictions.
-
-    Parameters
-    ----------
-    setup : object
-        Dataset or forecasting setup object containing pred_store.
-        pred_store stores prediction results indexed by stage,
-        model name and forecast horizon.
-
-    name : str
-        Name of the forecasting model whose predictions should be evaluated.
-
-    hname : str, default="1 day"
-        Forecast horizon identifier used to retrieve predictions.
-        For example, "1 day" represents a 24-hour forecast horizon.
-
-    stage : str, default="before_tuning"
-        Forecasting stage used to retrieve the predictions.
-        For example:
-        - "before_tuning": Predictions before hyperparameter tuning.
-        - "after_tuning": Predictions after hyperparameter tuning.
-
-    Returns
-    -------
-    pandas.Series
-        Mean Absolute Error (MAE) for each hour of the day (0–23).
-        The index represents the hour, and the values represent
-        the corresponding average absolute forecast errors.
-
-    Notes
-    -----
-    MAE is calculated as:
-
-        MAE = mean(|y_pred - y_true|)
-
-    Errors are grouped by the hour of the target timestamp,
-    allowing comparison of forecasting accuracy throughout the day.
-    """
-
-    # Retrieve the stored prediction results for the specified:
-    # forecasting stage, model and forecast horizon.
     d = setup.pred_store[(stage, name, hname)]
-
-    # Calculate the absolute forecast error for every prediction.
-    # Group predictions by the hour of their target timestamp (0–23).
-    # Calculate the mean absolute error separately for each hour.
-    return (
-        (d["y_pred"] - d["y_true"])
-        .abs()
-        .groupby(d["timestamp"].dt.hour)
-        .mean()
-    )
+    return (d["y_pred"] - d["y_true"]).abs().groupby(d["timestamp"].dt.hour).mean()
 
 
 def member_label(m):
@@ -936,39 +591,21 @@ def best_model(setup, names, stage="before_tuning", hname="1 day"):
     return t.loc[[n for n in names if n in t.index], hname].idxmin()
 
 
-def save_best(setup, stage="before_tuning", metric="MAE"):
-    """Write the forecasts of the best model of every horizon and the metrics of all models to setup.out_dir / stage."""
-    r = pd.DataFrame(setup.results)
-    r = r[r["stage"] == stage].drop_duplicates(["model", "horizon"], keep="last")
-    folder = setup.out_dir / stage; folder.mkdir(parents=True, exist_ok=True)
-    r.to_csv(folder / "metrics_all_models.csv", index=False)
-    summary = []
-    for hname in setup.horizons:
-        rh = r[r["horizon"] == hname]
-        best = rh.loc[rh[metric].idxmin()]
-        df = setup.pred_store[(stage, best["model"], hname)].assign(model=best["model"])
-        fname = folder / f"best_{hname.replace(' ', '')}.csv.gz"
-        df.to_csv(fname, index=False)
-        summary.append({"horizon": hname, "best model": best["model"], metric: round(best[metric], 1), "file": str(fname)})
-    return pd.DataFrame(summary)
-
-
-def weekly_plots(path, actual, horizon="1 day", year=None, title="", label="", pdf_name=None,
-                 weeks_per_figure=6, ncols=2, first_week=1, last_week=None, save_pdf=True, show=True):
-    """Actual prices vs saved forecasts, one panel per calendar week (Monday - Sunday) of `year`.
-    path   : a forecasts file (origin, step, timestamp, y_pred, model), e.g. one written by save_best
-    actual : the hourly price series (pandas Series)
-    year   : default = the year of the first forecast in the file"""
-    slug, path = horizon.replace(" ", ""), Path(path)
-    d = pd.read_csv(path, parse_dates=["origin", "timestamp"])
-    model_name = d["model"].iloc[0] if "model" in d else path.stem
+def weekly_plots(d, actual, horizon="1 day", year=None, title="", label="", pdf_file=None,
+                 weeks_per_figure=6, ncols=2, first_week=1, last_week=None, show=True):
+    """Actual prices vs forecasts, one panel per calendar week (Monday - Sunday) of `year`.
+    d        : forecasts table (origin, step, timestamp, y_pred, optional model)
+    actual   : the hourly price series (pandas Series)
+    year     : default = the year of the first forecast
+    pdf_file : if given, all weeks are also saved to this PDF"""
+    model_name = d["model"].iloc[0] if "model" in d else label
     year = d["timestamp"].iloc[0].year if year is None else year
     first_day, last_day = pd.Timestamp(f"{year}-01-01"), pd.Timestamp(f"{year}-12-31")
     mondays = pd.date_range(first_day - pd.Timedelta(days=first_day.weekday()), last_day, freq="W-MON")   # weeks start on Monday
     last_week = last_week or len(mondays)
     ymax = 1.05 * max(actual[str(year)].max(), d["y_pred"].max())               # common y-axis for all weeks
-    pdf_file = path.with_name(pdf_name or f"weekly_plots_{slug}.pdf")
-    pdf = PdfPages(pdf_file) if save_pdf else None
+    if pdf_file: Path(pdf_file).parent.mkdir(parents=True, exist_ok=True)
+    pdf = PdfPages(pdf_file) if pdf_file else None
     weeks = list(range(first_week, last_week + 1))
     for page in range(0, len(weeks), weeks_per_figure):
         chunk = weeks[page: page + weeks_per_figure]
@@ -1006,7 +643,7 @@ def weekly_plots(path, actual, horizon="1 day", year=None, title="", label="", p
         if show: plt.show()
         plt.close(fig)
     if pdf: pdf.close()
-    print("saved:", pdf_file)
+    if pdf: print("saved:", pdf_file)
 
 
 # ====================================================================================================
@@ -1047,8 +684,8 @@ def clean_params(row):
 # Step 9 — Final test on 2025
 # ====================================================================================================
 
-def monthly_hourly_quality(path, title="", show=True, metrics=("MAE", "nMAE, %", "RMSE", "mean error", "sMAPE, %")):
-    """Quality of a saved forecasts file by month x hour of the day (+ 'All' row / column).
+def monthly_hourly_quality(forecasts, title="", show=True, metrics=("MAE", "nMAE, %", "RMSE", "mean error", "sMAPE, %")):
+    """Quality of a forecasts table (timestamp, y_true, y_pred) by month x hour of the day (+ 'All' row / column).
     Returns the long table and one wide table per metric."""
     def aggregate(d, keys):
         """Metrics for every group of `keys`; e = actual - forecast (> 0: the forecast was too low)."""
@@ -1063,7 +700,7 @@ def monthly_hourly_quality(path, title="", show=True, metrics=("MAE", "nMAE, %",
                              "nMAE, %": 100 * g["MAE"] / g["mean_price"]}, index=g.index).join(g[[k for k in keys if k != "_all"]])
 
     months, hours, metrics = [calendar.month_abbr[m] for m in range(1, 13)], list(range(24)), list(metrics)
-    d = pd.read_csv(path, parse_dates=["origin", "timestamp"])
+    d = forecasts.copy()
     d["Month"] = d["timestamp"].dt.month.map(lambda m: calendar.month_abbr[m])
     d["Hour"] = d["timestamp"].dt.hour
     long = pd.concat([aggregate(d, ["Month", "Hour"]),
@@ -1105,7 +742,7 @@ def swp_mae(d, col):
 
 
 # ====================================================================================================
-# The frozen final method: training and forecasts (used by 2026_testing.ipynb)
+# The frozen final method: training and forecasts (used by 4_2026_testing.ipynb)
 # ====================================================================================================
 
 def to_hourly(path, target="DAM price", date_col="Date", hour_col="Start hour", verbose=True):
@@ -1228,12 +865,12 @@ def check_new_data(y, new_from="2026-01-01", low_price=100.0):
 
 
 def load_config(path="final_config.json"):
-    """The frozen settings of the final method saved by Step 11 of DAM_price_forecast.ipynb."""
+    """The frozen settings of the final method saved by Step 11 of 3_tuning_and_test.ipynb."""
     return json.loads(Path(path).read_text())
 
 
 # ====================================================================================================
-# Test of a new year (2026_testing.ipynb)
+# Test of a new year (4_2026_testing.ipynb)
 # ====================================================================================================
 
 HORIZON_HOURS = {"1 day": 24, "3 days": 72, "7 days": 168}
@@ -1288,10 +925,10 @@ def year_backtest(y, cfg, year, folder="predictions/yearly", rerun=False, verbos
     return res
 
 
-def compare_with_saved(res, pattern, slug="7days"):
-    """Does the backtest reproduce a saved one (Step 10 files: columns base, flagged, final)?
+def compare_with_saved(res, path):
+    """Does the backtest reproduce a saved one (Step 10 files of part 3: columns base, flagged, final)?
     Returns the largest differences of the base forecast and the final forecast, and whether the flags agree."""
-    saved = pd.read_csv(pattern.format(slug=slug), parse_dates=["origin", "timestamp"])
+    saved = pd.read_csv(path, parse_dates=["origin", "timestamp"])
     m = saved.merge(res, on=["origin", "step"], how="inner")
     return {"compared rows": len(m), "saved rows": len(saved),
             "max |base - saved base|": float((m["forecast_base"] - m["base"]).abs().max()),
@@ -1388,12 +1025,10 @@ def hourly_skill(results, h=24, months=None):
     return pd.DataFrame(out)
 
 
-def to_forecast_file(res, path, model_name, h=24, col="forecast"):
-    """The forecasts in column `col` up to `h` hours ahead in the file layout of weekly_plots / monthly_hourly_quality."""
+def to_forecast_table(res, model_name, h=24, col="forecast"):
+    """The forecasts in column `col` up to `h` hours ahead in the layout of weekly_plots / monthly_hourly_quality."""
     d = res[res["step"] <= h][["origin", "step", "timestamp", "y_true", col]].rename(columns={col: "y_pred"})
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    d.assign(model=model_name).to_csv(path, index=False)
-    return Path(path)
+    return d.assign(model=model_name)
 
 
 def next_day_forecast(y, cfg, horizon=24, folder="forecasts"):
@@ -1420,7 +1055,7 @@ def next_day_forecast(y, cfg, horizon=24, folder="forecasts"):
 
 
 # ====================================================================================================
-# Switch to naive 24 after a bad period (2026_testing.ipynb)
+# Switch to naive 24 after a bad period (4_2026_testing.ipynb)
 # ====================================================================================================
 
 def daily_errors(results, h=24):
