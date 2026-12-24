@@ -12,12 +12,25 @@ The project is a time-series study:
 ## Repository
 
 ```
-├── DAM_price_forecast.ipynb   # analysis, models, tuning, test 2025, saving the final model
-├── 2026_testing.ipynb         # the frozen model on 2026, forecast rules, next-day forecast
-├── func.py                    # functions used by both notebooks
-├── final_config.json          # the frozen final model
-└── prices.csv                 # hourly DAM prices
+├── 1_data_and_eda.ipynb        # part 1, Steps 1 – 3: data, exploratory analysis, stationarity
+├── 2_models_validation.ipynb   # part 2, Steps 4 – 7: all models on 2024, ensembles, choice of the best model
+├── 3_tuning_and_test.ipynb     # part 3, Steps 8 – 11: tuning, test on 2025, rule 1, saving the final model
+├── 4_2026_testing.ipynb        # part 4, Steps 12 – 21: the frozen model on 2026, rules 2 – 3, next-day forecast
+├── func.py                     # functions used by all notebooks
+├── final_config.json           # the frozen final model (written in Step 11)
+└── prices.csv                  # hourly DAM prices
 ```
+
+Each part ends with a short conclusion. Run the notebooks in order: each one uses what the previous one saved.
+
+| Written by | Files | Used for |
+|---|---|---|
+| part 2 | `predictions/state_models.pkl.gz` | handing the models and results over to part 3 |
+| part 3 | `predictions/metrics_all_models.csv` | metrics of all models, 2024 and 2025 |
+| part 3 | `predictions/final_model_2024.csv.gz`, `final_model_2025.csv.gz` | forecasts of the final model, with and without rule 1 |
+| part 3 | `predictions/weekly_plots_2024.pdf`, `weekly_plots_2025.pdf` | weekly views |
+| part 4 | `predictions/yearly/` | yearly backtests of the frozen model and the weekly view of 2026 |
+| part 4 | `forecasts/forecast_YYYYMMDD.csv` | forecast for the day after the last date in the data |
 
 ## Market context
 
@@ -54,7 +67,7 @@ The heavy attack waves of winter 2025 – 2026 and autumn 2026 pushed the monthl
 
 Three simple rules fix the model's weak spots. Each uses only data known at 00:00 and changes only the next 24 hours.
 
-**Rule 1 — near-zero hours (/3).** If an hour's price yesterday was below 100 UAH/MWh, today's forecast for that hour is divided by 3. After sunny days with near-zero midday prices, the ensemble still forecasts thousands. The divisor was chosen on 2024 and tested on 2025.
+**Rule 1 — near-zero hours (/3), part 3.** If an hour's price yesterday was below 100 UAH/MWh, today's forecast for that hour is divided by 3. After sunny days with near-zero midday prices, the ensemble still forecasts thousands. The divisor was chosen on 2024 and tested on 2025.
 
 | | 2024 | 2025 | 2026 |
 |---|---|---|---|
@@ -62,9 +75,9 @@ Three simple rules fix the model's weak spots. Each uses only data known at 00:0
 | MAE on flagged hours, without → with the rule | 872 → 734 | 885 → 618 | 795 → 683 |
 | Overall 1-day MAE lower by | 0.2 % | 0.9 % | 0.5 % |
 
-**Rule 2 — evening on naive 24 (19 – 23 h).** At these hours the model loses to "yesterday" in every year: −1 to −29 % per hour in 2024, −2 to −6 % at 19 – 22 h in 2025, and −1 to −9 % in 2026. So the forecast for these hours is yesterday's price.
+**Rule 2 — evening on naive 24 (19 – 23 h), part 4.** At these hours the model loses to "yesterday" in every year: −1 to −29 % per hour in 2024, −2 to −6 % at 19 – 22 h in 2025, and −1 to −9 % in 2026. So the forecast for these hours is yesterday's price.
 
-**Rule 3 — switch after a bad month.** If over the last 28 days the forecast (after rules 1 – 2) was worse than naive 24 by more than 5 %, the whole next day is forecast with naive 24. The window and margin were chosen as the best mean 1-day gain over 2025 and 2026. The switch was on for 0.3 % of the days in 2024, never in 2025, and for 18.3 % of the days in 2026.
+**Rule 3 — switch after a bad month, part 4.** If over the last 28 days the forecast (after rules 1 – 2) was worse than naive 24 by more than 5 %, the whole next day is forecast with naive 24. The window and margin were chosen as the best mean 1-day gain over 2025 and 2026. The switch was on for 0.3 % of the days in 2024, never in 2025, and for 18.3 % of the days in 2026.
 
 **Effect of the rules**, 1-day MAE in UAH/MWh, whole years (2026: January – November), gain over naive 24 in brackets:
 
@@ -104,7 +117,8 @@ In 2026, gain over naive 24 by month: final model → + rule 2 → + rule 3 (day
   - the model is chosen by code on the 1-day MAE of 2024;
   - XGBoost is tuned with random search and Hyperopt (time-ordered splits);
   - a change is kept only if it improves the model by more than 1 %. None passed.
-- **Test on 2025:** the frozen model. **2026** is tested in a separate notebook, which first reproduces the 2024 – 2025 backtests exactly.
+- **Test on 2025:** the frozen model (part 3).
+- **Test on 2026:** part 4 first reproduces the saved 2024 – 2025 backtests of part 3 exactly, then tests the frozen model on 2026.
 
 ## Limitations and next steps
 
