@@ -1,12 +1,16 @@
 """Functions and classes of the DAM price forecast project (hourly DAM price forecast, Ukraine).
 The notebooks 1_data_and_eda, 2_models_validation, 3_tuning_and_test and 4_2026_testing import them with `from func import *`.
 Every function gets its data as parameters; none of them reads variables of a notebook."""
+from __future__ import annotations          # annotations are not evaluated at run time (types can be named before they are defined)
+
 import warnings
 warnings.filterwarnings("ignore")
 
 import calendar, copy, json, logging, re, time
+from collections.abc import Callable, Hashable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import numpy as np
 import pandas as pd
@@ -17,7 +21,7 @@ from tqdm import tqdm
 try:
     from IPython.display import display
 except ImportError:                      # outside Jupyter
-    display = print
+    display = print                      # type: ignore[assignment]
 
 import statsmodels.api as sm
 from statsmodels.tsa.seasonal import seasonal_decompose
@@ -31,7 +35,7 @@ from darts.utils.utils import SeasonalityMode
 
 from sklearn.linear_model import Ridge
 from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.pipeline import make_pipeline
+from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.inspection import permutation_importance
@@ -40,8 +44,22 @@ from xgboost import XGBRegressor
 import torch, torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
+if TYPE_CHECKING:                            # only for the type hints, not imported at run time
+    from darts.models.forecasting.forecasting_model import ForecastingModel
+    from statsmodels.tsa.seasonal import DecomposeResult
+
+# ---- type aliases used in the hints ----
+TimeLike: TypeAlias = str | pd.Timestamp                          # a date / time: "2025-01-01" or pd.Timestamp
+Spec: TypeAlias = dict[str, Any]                                  # settings of one model (e.g. the LSTM spec, a member of final_config.json)
+Config: TypeAlias = dict[str, Any]                                # the frozen final method (final_config.json)
+Models: TypeAlias = dict[str, Any]                                # fitted members + settings, returned by train_models
+Results: TypeAlias = dict[int, pd.DataFrame]                      # year -> backtest table of the final method
+MemberData: TypeAlias = dict[str, tuple[pd.DataFrame, pd.Series]] # horizon -> (forecasts of the members, actual prices), from member_matrix
+Regressor: TypeAlias = Any                                        # a model with fit / predict (scikit-learn pipeline, XGBRegressor, ...)
+OriginMask: TypeAlias = Callable[[pd.Index], np.ndarray]          # origins -> True / False (which forecasts to use)
+
 # columns of the feature table (Step 6) that are not model inputs
-NON_FEATURES = ("origin", "target_ts", "level", "y_true", "y_ratio")
+NON_FEATURES: tuple[str, ...] = ("origin", "target_ts", "level", "y_true", "y_ratio")
 
 
 # ====================================================================================================
@@ -52,8 +70,20 @@ NON_FEATURES = ("origin", "target_ts", "level", "y_true", "y_ratio")
 # Step 2 — Exploratory analysis: trend, seasonality, decomposition
 # ====================================================================================================
 
-def zoom(dec, title, start=None, end=None):
-    """The 4 parts of a decomposition for a short window (default: the first 3 weeks)."""
+def zoom(dec: DecomposeResult, title: str, start: TimeLike | None = None, end: TimeLike | None = None) -> None:
+    """The 4 parts of a decomposition for a short window (default: the first 3 weeks).
+
+    Args:
+        dec: Result of statsmodels seasonal_decompose.
+        title: Title of the figure.
+        start: First time shown; None = the first hour of the series.
+        end: Last time shown; None = start + 21 days.
+    Returns:
+        None (shows the figure).
+    Example:
+        dec_add = seasonal_decompose(y_eda, model="additive", period=24)
+        zoom(dec_add, "Additive decomposition, period = 24 (3 weeks zoom)", "2024-03-04", "2024-03-24")
+    """
     start = dec.observed.index[0] if start is None else pd.Timestamp(start)
     end = start + pd.Timedelta(days=21) if end is None else pd.Timestamp(end)
     fig, axes = plt.subplots(4, 1, figsize=(14, 9), sharex=True)
@@ -67,8 +97,20 @@ def zoom(dec, title, start=None, end=None):
 # Step 3 — Stationarity, transformations, ACF / PACF
 # ====================================================================================================
 
-def stationarity_report(s, name, maxlag=48, alpha=0.05):
-    """ADF (H0: unit root) and KPSS (H0: stationary) for one series."""
+def stationarity_report(s: pd.Series, name: str, maxlag: int = 48, alpha: float = 0.05) -> dict[str, Any]:
+    """ADF (H0: unit root) and KPSS (H0: stationary) for one series.
+
+    Args:
+        s: The series to test (NaN values are dropped).
+        name: Name of the series in the report.
+        maxlag: Largest lag of the ADF test (the lag is then chosen by AIC).
+        alpha: Significance level of both tests.
+    Returns:
+        One report row: series, ADF p, KPSS p and the verdict (stationary / non-stationary / mixed).
+    Example:
+        stationarity_report(y_eda, "raw price")
+        # -> {"series": "raw price", "ADF p": ..., "KPSS p (capped 0.01-0.1)": 0.01, "verdict": ...}
+    """
     s = s.dropna()
     adf_p = adfuller(s, maxlag=maxlag, autolag="AIC")[1]
     with warnings.catch_warnings():
@@ -82,8 +124,19 @@ def stationarity_report(s, name, maxlag=48, alpha=0.05):
                        else "mixed / check"}
 
 
-def acf_pacf(s, title, lags=24 * 8, period=24):
-    """ACF and PACF side by side; a red line at every multiple of `period`."""
+def acf_pacf(s: pd.Series, title: str, lags: int = 24 * 8, period: int = 24) -> None:
+    """ACF and PACF side by side; a red line at every multiple of `period`.
+
+    Args:
+        s: The series (NaN values are dropped).
+        title: Text added to the titles of both plots.
+        lags: Number of lags shown.
+        period: Distance between the red lines (24 = daily).
+    Returns:
+        None (shows the figure).
+    Example:
+        acf_pacf(np.log(y_eda), "log price (8 days)", lags=24 * 8, period=24)
+    """
     s = s.dropna()
     fig, axes = plt.subplots(1, 2, figsize=(15, 4))
     plot_acf(s,  lags=lags, ax=axes[0], zero=False, auto_ylims=True)
@@ -104,48 +157,102 @@ class Setup:
     Every helper gets it as its FIRST argument, so no helper reads global variables.
     For another dataset or another period just make a new Setup."""
     y: pd.Series                                     # regular hourly series; nothing after y.index[-1] is ever used
-    start: pd.Timestamp                              # first forecast origin (00:00)
-    horizons: dict                                   # name -> hours ahead
+    start: pd.Timestamp                              # first forecast origin (00:00); a string like "2024-01-01" is converted in __post_init__
+    horizons: dict[str, int]                         # name -> hours ahead
     stride: int = 24                                 # hours between two forecast origins
-    out_dir: Path = Path("predictions")              # where files are written
-    pred_store: dict = field(default_factory=dict)   # (stage, model, horizon) -> forecasts table
-    results: list = field(default_factory=list)      # one metrics row per (stage, model, horizon)
-    ft: pd.DataFrame = None                          # feature table of Step 6 (filled by add_features)
-    features: list = None                            # its feature columns
-    last_fit: dict = field(default_factory=dict)     # last fitted ML model per name
-    ensembles: dict = field(default_factory=dict)    # ensemble name -> (members, "mean" / "median"), filled by ensemble()
+    out_dir: Path | str = Path("predictions")        # where files are written
+    pred_store: dict[tuple[str, str, str], pd.DataFrame] = field(default_factory=dict)   # (stage, model, horizon) -> forecasts table
+    results: list[dict[str, Any]] = field(default_factory=list)                          # one metrics row per (stage, model, horizon)
+    ft: pd.DataFrame | None = None                   # feature table of Step 6 (filled by add_features)
+    features: list[str] | None = None                # its feature columns
+    last_fit: dict[str, tuple[Regressor, pd.DataFrame]] = field(default_factory=dict)    # last fitted ML model (+ its test rows) per name
+    ensembles: dict[str, tuple[list[str], str]] = field(default_factory=dict)            # ensemble name -> (members, "mean" / "median")
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
+        """Convert `start` and `out_dir` and make the Darts copy of the series (Setup.series).
+
+        Returns:
+            None.
+        Example:
+            VAL = Setup(y=y_tv, start="2024-01-01", horizons={"1 day": 24, "3 days": 72, "7 days": 168})
+            # __post_init__ runs here: VAL.start is now pd.Timestamp("2024-01-01")
+        """
         self.start = pd.Timestamp(self.start)
         self.out_dir = Path(self.out_dir)
         self.series = TimeSeries.from_series(self.y, freq="h")      # the same data for the Darts models
 
     @property
-    def end(self):          # last known hour
+    def end(self) -> pd.Timestamp:
+        """The last known hour of the series.
+
+        Returns:
+            Timestamp of the last hour of setup.y.
+        Example:
+            VAL.end          # -> Timestamp("2024-12-31 23:00:00")
+        """
         return self.y.index[-1]
 
     @property
-    def h_max(self):        # the longest horizon
+    def h_max(self) -> int:
+        """The longest horizon of the setup, in hours.
+
+        Returns:
+            The largest value of setup.horizons.
+        Example:
+            VAL.h_max        # -> 168
+        """
         return max(self.horizons.values())
 
     @property
-    def origins(self):      # all forecast origins (some are dropped later for long horizons)
+    def origins(self) -> pd.DatetimeIndex:
+        """All forecast origins from `start` to the last day, every `stride` hours.
+
+        Returns:
+            DatetimeIndex of the origins (some are dropped later for long horizons).
+        Example:
+            VAL.origins      # -> DatetimeIndex(["2024-01-01", "2024-01-02", ...])
+        """
         return pd.date_range(self.start, self.end.normalize(), freq=f"{self.stride}h")
 
 
-def add_model(models, name, run, spec=None, setup=None, stage="before_tuning"):
+def add_model(models: dict[str, dict[str, Any]], name: str, run: Callable[[Setup, str], None], spec: Spec | None = None,
+              setup: Setup | None = None, stage: str = "before_tuning") -> str:
     """Remember how a model is made: run(setup, stage) computes its backtest. The test year (Step 9) calls the same
-    function, so validation and test use exactly the same models. `spec` = its settings for the final forecast
-    forecast functions of the next-year test (None = the model cannot be used there). With `setup` the backtest is run at once."""
+    function, so validation and test use exactly the same models.
+
+    Args:
+        models: The model registry {name: {"run": ..., "spec": ...}}; changed in place.
+        name: Name of the model.
+        run: Function run(setup, stage) that computes and registers the backtest of the model.
+        spec: Settings of the model for the final forecast (None = the model cannot be used there).
+        setup: If given, the backtest is run at once on this setup.
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+    Returns:
+        The name of the model.
+    Example:
+        add_model(MODELS, "Naive seasonal 24",
+                  lambda s, st: backtest_darts(s, NaiveSeasonal(K=24), "Naive seasonal 24", st),
+                  spec={"kind": "naive"}, setup=VAL)
+    """
     models[name] = {"run": run, "spec": spec}
     if setup is not None:
         run(setup, stage)
     return name
 
 
-def matrix_to_table(y, origin_pos, pred):
-    """Forecasts as a matrix (one row per origin, one column per lead hour) -> the same long table.
-    `origin_pos` = positions of the origins in y; all forecast hours must lie inside y."""
+def matrix_to_table(y: pd.Series, origin_pos: np.ndarray, pred: np.ndarray) -> pd.DataFrame:
+    """Forecasts as a matrix (one row per origin, one column per lead hour) -> the same as a long table.
+
+    Args:
+        y: Regular hourly price series (pandas Series with a DatetimeIndex).
+        origin_pos: Positions of the origins in y (all forecast hours must lie inside y).
+        pred: Forecasts, shape (number of origins, hours ahead).
+    Returns:
+        Table with origin, step, timestamp, y_true, y_pred (one row per origin and lead hour).
+    Example:
+        pos = VAL.y.index.get_indexer(VAL.origins[:10])           # 10 origins
+        table = matrix_to_table(VAL.y, pos, np.zeros((10, 24)))   # -> 240 rows
+    """
     origin_pos = np.asarray(origin_pos); n_o, h = pred.shape
     pos = (origin_pos[:, None] + np.arange(h)[None, :]).ravel()
     return pd.DataFrame({"origin": np.repeat(y.index[origin_pos], h),
@@ -155,9 +262,20 @@ def matrix_to_table(y, origin_pos, pred):
                          "y_pred": np.asarray(pred, float).ravel()})
 
 
-def register(setup, name, forecasts, hname, stage="before_tuning"):
-    """Store the forecasts of one model for one horizon and compute its metrics.
-    `forecasts` = list of Darts forecasts or a ready table with origin, step, timestamp, y_true, y_pred."""
+def register(setup: Setup, name: str, forecasts: pd.DataFrame | list[TimeSeries], hname: str, stage: str = "before_tuning") -> None:
+    """Store the forecasts of one model for one horizon and compute its metrics (MAE, RMSE, sMAPE, nMAE).
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        name: Name of the model.
+        forecasts: A list of Darts forecasts or a ready table with origin, step, timestamp, y_true, y_pred.
+        hname: Name of the horizon ("1 day", "3 days", "7 days").
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+    Returns:
+        None (the forecasts go to setup.pred_store, the metrics to setup.results).
+    Example:
+        register(VAL, "My model", table, "1 day", "before_tuning")   # table: origin, step, timestamp, y_true, y_pred
+    """
     if isinstance(forecasts, pd.DataFrame):
         df = forecasts
     else:                                                       # list of Darts forecasts -> origin, step, timestamp, y_true, y_pred
@@ -175,17 +293,38 @@ def register(setup, name, forecasts, hname, stage="before_tuning"):
                           "nMAE %": 100 * e.abs().mean() / df["y_true"].mean()})
 
 
-def results_table(setup, stage="before_tuning", metric="MAE", order=None):
-    """Table of one metric: rows = models, columns = horizons. `order` = optional list of models."""
+def results_table(setup: Setup, stage: str = "before_tuning", metric: str = "MAE", order: Sequence[str] | None = None) -> pd.DataFrame:
+    """Table of one metric: rows = models, columns = horizons.
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+        metric: "MAE", "RMSE", "sMAPE" or "nMAE %".
+        order: Models to show, in this order; None = all models.
+    Returns:
+        DataFrame with the metric for every model and horizon.
+    Example:
+        results_table(VAL, "before_tuning", "MAE", order=["Naive seasonal 24", "Ridge (lag features)"])
+    """
     r = pd.DataFrame(setup.results)
     r = r[r["stage"] == stage].drop_duplicates(["model", "horizon"], keep="last")
     t = r.pivot(index="model", columns="horizon", values=metric)[list(setup.horizons)]
     return t if order is None else t.loc[order]
 
 
-def show_results(setup, stage="before_tuning", metrics=("MAE", "RMSE", "sMAPE", "nMAE %")):
+def show_results(setup: Setup, stage: str = "before_tuning",
+                 metrics: Sequence[str] = ("MAE", "RMSE", "sMAPE", "nMAE %")) -> pd.DataFrame:
     """Show a table for each metric: the best model first (by its best MAE), the best value of each column in green.
-    Returns the MAE table in this order (used later for charts)."""
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+        metrics: The metrics to show, one table each.
+    Returns:
+        The MAE table in the shown order (used later for charts).
+    Example:
+        mae = show_results(VAL, "before_tuning", metrics=("MAE", "nMAE %"))
+    """
     titles = {"MAE": "MAE", "RMSE": "RMSE", "sMAPE": "sMAPE, %", "nMAE %": "nMAE, % of the mean price"}
     mae = results_table(setup, stage, "MAE"); order = mae.min(axis=1).sort_values().index
     for m in metrics:
@@ -195,8 +334,22 @@ def show_results(setup, stage="before_tuning", metrics=("MAE", "RMSE", "sMAPE", 
     return mae.loc[order]
 
 
-def backtest_darts(setup, model, name, stage="before_tuning", retrain=True, **kwargs):
-    """Rolling-origin backtest of a Darts model for all horizons of the setup."""
+def backtest_darts(setup: Setup, model: ForecastingModel, name: str, stage: str = "before_tuning", retrain: bool = True,
+                   **kwargs: Any) -> None:
+    """Rolling-origin backtest of a Darts model for all horizons of the setup.
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        model: A Darts forecasting model (e.g. NaiveSeasonal(K=24)).
+        name: Name of the model in the results.
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+        retrain: Refit the model at every origin (passed to historical_forecasts).
+        kwargs: Other arguments of Darts historical_forecasts.
+    Returns:
+        None (the forecasts are registered in the setup).
+    Example:
+        backtest_darts(VAL, NaiveSeasonal(K=24), "Naive seasonal 24", "before_tuning")
+    """
     for hname, h in setup.horizons.items():
         fc = model.historical_forecasts(setup.series, start=setup.start, forecast_horizon=h, stride=setup.stride,
                                         retrain=retrain, last_points_only=False, verbose=False, **kwargs)
@@ -204,10 +357,23 @@ def backtest_darts(setup, model, name, stage="before_tuning", retrain=True, **kw
     print(f"done: {name}")
 
 
-def seasonal_mean_backtest(setup, name, period, n, stage="before_tuning", stat="mean"):
+def seasonal_mean_backtest(setup: Setup, name: str, period: int, n: int, stage: str = "before_tuning", stat: str = "mean") -> None:
     """Custom baseline: forecast = mean (or median) of the same hour over the previous `n` seasons
-    (period=24 -> previous days, period=168 -> same weekday in previous weeks).
-    Only values that were already known at the forecast origin are used. Vectorised: no loop over origins."""
+    (period=24 -> previous days, period=168 -> same weekday in previous weeks). Only values known at the
+    forecast origin are used. Vectorised: no loop over origins.
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        name: Name of the model in the results.
+        period: Length of a season in hours (24 or 168).
+        n: Number of previous seasons used.
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+        stat: "mean" or "median".
+    Returns:
+        None (the forecasts are registered in the setup).
+    Example:
+        seasonal_mean_backtest(VAL, "Mean of last 7 days (same hour)", period=24, n=7, stage="before_tuning", stat="mean")
+    """
     vals = setup.y.to_numpy(float)
     pos0 = setup.y.index.get_indexer(setup.origins)                    # position of every origin in y
     agg = np.mean if stat == "mean" else np.median
@@ -221,9 +387,25 @@ def seasonal_mean_backtest(setup, name, period, n, stage="before_tuning", stat="
     print(f"done: {name}")
 
 
-def plot_lead_time(setup, names, hname="7 days", stage="before_tuning", title=None, bold=(), dashed=(), smooth=6):
+def plot_lead_time(setup: Setup, names: Sequence[str], hname: str = "7 days", stage: str = "before_tuning", title: str | None = None,
+                   bold: Sequence[str] = (), dashed: Sequence[str] = (), smooth: int = 6) -> None:
     """MAE as a function of the lead hour (smoothed over `smooth` hours), one line per model.
-    `bold` / `dashed` = models drawn with a thick / dashed line."""
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        names: Models to draw.
+        hname: Horizon whose forecasts are used.
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+        title: Title of the plot; None = a default title.
+        bold: Models drawn with a thick line.
+        dashed: Models drawn with a thick dashed line.
+        smooth: Width of the rolling mean, in hours.
+    Returns:
+        None (shows the figure).
+    Example:
+        plot_lead_time(VAL, ["Naive seasonal 24", BEST], hname="7 days", bold=[BEST],
+                       title="MAE vs lead time, 7-day forecasts")
+    """
     fig, ax = plt.subplots(figsize=(14, 4.5))
     for name in names:
         d = setup.pred_store[(stage, name, hname)]
@@ -239,17 +421,43 @@ def plot_lead_time(setup, names, hname="7 days", stage="before_tuning", title=No
 # Step 5 — Statistical models
 # ====================================================================================================
 
-def register_matrix(setup, name, origins, pred, stage):
-    """Forecasts of all origins as a matrix (rows = origins, columns = the longest horizon) -> register every horizon."""
-    pos0 = setup.y.index.get_indexer(pd.DatetimeIndex(origins)); pred = np.asarray(pred, float)
+def register_matrix(setup: Setup, name: str, origins: Sequence[pd.Timestamp] | pd.DatetimeIndex | np.ndarray,
+                    pred: np.ndarray | list[np.ndarray], stage: str) -> None:
+    """Forecasts of all origins as a matrix (rows = origins, columns = the longest horizon) -> register every horizon.
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        name: Name of the model.
+        origins: Forecast origins, one per row of `pred`.
+        pred: Forecasts, shape (number of origins, setup.h_max).
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+    Returns:
+        None (every horizon is registered in the setup).
+    Example:
+        register_matrix(VAL, "My model", VAL.origins, np.zeros((len(VAL.origins), VAL.h_max)), "before_tuning")
+    """
+    pos0 = setup.y.index.get_indexer(pd.DatetimeIndex(origins)); P = np.asarray(pred, float)
     for hn, h in setup.horizons.items():
         keep = pos0 + h <= len(setup.y)                            # = keep_origin
-        register(setup, name, matrix_to_table(setup.y, pos0[keep], pred[keep, :h]), hn, stage)
+        register(setup, name, matrix_to_table(setup.y, pos0[keep], P[keep, :h]), hn, stage)
 
 
-def backtest_local(setup, make_model, name, window_days=56, stage="before_tuning"):
+def backtest_local(setup: Setup, make_model: Callable[[], ForecastingModel], name: str, window_days: int = 56,
+                   stage: str = "before_tuning") -> None:
     """Refit a local model on the last `window_days` before every origin and forecast the longest horizon;
-    shorter horizons are its first hours."""
+    shorter horizons are its first hours.
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        make_model: Function without arguments that returns a new, unfitted Darts model.
+        name: Name of the model in the results.
+        window_days: Length of the training window, in days.
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+    Returns:
+        None (the forecasts are registered in the setup).
+    Example:
+        backtest_local(VAL, lambda: Theta(seasonality_period=24), "Theta (24)", window_days=56)
+    """
     preds = []
     for origin in tqdm(setup.origins, desc=name):
         train = setup.series.slice(origin - pd.Timedelta(days=window_days), origin - pd.Timedelta(hours=1))
@@ -260,11 +468,28 @@ def backtest_local(setup, make_model, name, window_days=56, stage="before_tuning
     print(f"done: {name}")
 
 
-def backtest_sarimax(setup, name, order, seasonal_order, use_exog=False, window_days=28, refit_every=7,
-                     stage="before_tuning"):
+def backtest_sarimax(setup: Setup, name: str, order: tuple[int, int, int], seasonal_order: tuple[int, int, int, int],
+                     use_exog: bool = False, window_days: int = 28, refit_every: int = 7, stage: str = "before_tuning") -> None:
     """SARIMA(X) on the log price of the last `window_days`; parameters re-estimated every `refit_every` origins,
-    in between only the state is updated with the newest data."""
-    fitted, preds, h = None, [], setup.h_max
+    in between only the state is updated with the newest data.
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        name: Name of the model in the results.
+        order: (p, d, q) of the model.
+        seasonal_order: (P, D, Q, s) of the model.
+        use_exog: Add a weekend dummy as an exogenous variable (SARIMAX).
+        window_days: Length of the training window, in days.
+        refit_every: Re-estimate the parameters every this many origins.
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+    Returns:
+        None (the forecasts are registered in the setup).
+    Example:
+        backtest_sarimax(VAL, "SARIMA (1,1,1)(0,1,1)[24] log", (1, 1, 1), (0, 1, 1, 24), use_exog=False,
+                         window_days=28, refit_every=7)
+    """
+    fitted: Any = None                                              # SARIMAX results, set at the first origin
+    preds, h = [], setup.h_max
     for i, origin in enumerate(tqdm(setup.origins, desc=name)):
         win = np.log(setup.y.loc[origin - pd.Timedelta(days=window_days): origin - pd.Timedelta(hours=1)])
         fut_idx = pd.date_range(origin, periods=h, freq="h")
@@ -284,21 +509,46 @@ def backtest_sarimax(setup, name, order, seasonal_order, use_exog=False, window_
 # Step 6 — Machine learning on lag and calendar features
 # ====================================================================================================
 
-def min_history(n_day_lags=14, n_week_lags=3, level_hours=168):
-    """Hours of history needed before the first origin."""
+def min_history(n_day_lags: int = 14, n_week_lags: int = 3, level_hours: int = 168) -> int:
+    """Hours of history needed before the first origin.
+
+    Args:
+        n_day_lags: Number of daily lags (same hour, previous days).
+        n_week_lags: Number of weekly lags (same hour and weekday).
+        level_hours: Hours used for the price level (the mean of the last week).
+    Returns:
+        The number of hours.
+    Example:
+        min_history(n_day_lags=14, n_week_lags=3)     # -> 504 hours (21 days)
+    """
     return max(24 * n_day_lags, 168 * n_week_lags, level_hours)
 
 
-def build_feature_table(y, origins, h=168, n_day_lags=14, n_week_lags=3):
-    """One row per (origin, lead step). Uses only values strictly before the origin
-    (the part of y after the origin may be NaN; it is only used for the target y_true)."""
+def build_feature_table(y: pd.Series, origins: Sequence[pd.Timestamp] | pd.DatetimeIndex, h: int = 168,
+                        n_day_lags: int = 14, n_week_lags: int = 3) -> pd.DataFrame:
+    """One row per (origin, lead step) with lag and calendar features. Uses only values strictly before the
+    origin (the part of y after the origin may be NaN; it is only used for the target y_true).
+    All lags are divided by the price level (mean of the last 168 hours).
+
+    Args:
+        y: Regular hourly price series (pandas Series with a DatetimeIndex).
+        origins: Forecast origins (00:00).
+        h: Hours ahead (at most 168).
+        n_day_lags: Number of daily lags.
+        n_week_lags: Number of weekly lags.
+    Returns:
+        Feature table with the features, step, origin, target_ts, level, y_true and y_ratio (= y_true / level).
+    Example:
+        ft = build_feature_table(y, pd.date_range("2024-01-01", "2024-01-31", freq="D"), h=168, n_day_lags=14, n_week_lags=3)
+        # -> 31 origins x 168 steps = 5 208 rows
+    """
     assert h <= 168, "week lag 1 would be after the origin for h > 168"
     vals, idx, n = y.to_numpy(float), y.index, len(y)
     p0 = idx.get_indexer(pd.DatetimeIndex(origins))                    # position of each origin in the series
     assert (p0 >= min_history(n_day_lags, n_week_lags)).all(), "not enough history before the first origin"
     k = np.arange(h)
     Pos = p0[:, None] + k[None, :]                                      # position of every target hour
-    m = k // 24 + 1                                                     # days back to the nearest *known* same hour
+    m: np.ndarray = k // 24 + 1                                         # days back to the nearest *known* same hour
     win168 = sliding_window_view(vals, 168)[p0 - 168]                   # last week before every origin (no Python loop)
     level = win168.mean(axis=1)[:, None]
     L = np.broadcast_to(level, Pos.shape)
@@ -329,12 +579,32 @@ def build_feature_table(y, origins, h=168, n_day_lags=14, n_week_lags=3):
     return ft
 
 
-def feature_names(ft, non_features=NON_FEATURES):
+def feature_names(ft: pd.DataFrame, non_features: Sequence[str] = NON_FEATURES) -> list[str]:
+    """The model inputs: all columns of the feature table except `non_features`.
+
+    Args:
+        ft: Feature table from build_feature_table.
+        non_features: Columns that are not inputs.
+    Returns:
+        List of feature column names.
+    Example:
+        feats = feature_names(ft)      # -> ["d1", ..., "d14", "w1", "w2", "w3", "d_mean7", ..., "hour", "dow", ...]
+    """
     return [c for c in ft.columns if c not in non_features]
 
 
-def add_features(setup, n_day_lags=14, n_week_lags=3):
-    """Build the feature table for every day of setup.y (from the first day with enough history) and store it in the setup."""
+def add_features(setup: Setup, n_day_lags: int = 14, n_week_lags: int = 3) -> Setup:
+    """Build the feature table for every day of setup.y (from the first day with enough history) and store it in the setup.
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        n_day_lags: Number of daily lags.
+        n_week_lags: Number of weekly lags.
+    Returns:
+        The same setup with setup.ft and setup.features filled.
+    Example:
+        add_features(VAL, n_day_lags=14, n_week_lags=3)     # fills VAL.ft and VAL.features
+    """
     first = setup.y.index[min_history(n_day_lags, n_week_lags)].ceil("D")
     origins = pd.date_range(first, setup.end.normalize(), freq="D")
     setup.ft = build_feature_table(setup.y, origins, setup.h_max, n_day_lags, n_week_lags)
@@ -342,11 +612,26 @@ def add_features(setup, n_day_lags=14, n_week_lags=3):
     return setup
 
 
-def backtest_ml(setup, make_model, name, stage="before_tuning", halflife_days=None, weight_param="sample_weight"):
+def backtest_ml(setup: Setup, make_model: Callable[[list[str]], Regressor], name: str, stage: str = "before_tuning",
+                halflife_days: float | None = None, weight_param: str = "sample_weight") -> None:
     """Walk-forward backtest of an ML model on the feature table of the setup (add_features first).
-    make_model(features) must return a new, unfitted model.
     The model is refitted on the 1st of every month on all rows whose target is already known.
-    halflife_days: optional recency weights (rows `halflife_days` old count half)."""
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        make_model: Function make_model(features) that returns a new, unfitted model.
+        name: Name of the model in the results.
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+        halflife_days: Optional recency weights: rows this many days old count half; None = equal weights.
+        weight_param: Name of the sample-weight argument of model.fit (e.g. "ridge__sample_weight" for a
+            pipeline).
+    Returns:
+        None (the forecasts are registered in the setup).
+    Example:
+        backtest_ml(VAL, lambda feats: make_ridge(feats, alpha=1.0), "Ridge (lag features)", "before_tuning",
+                    halflife_days=180, weight_param="ridge__sample_weight")
+    """
+    assert setup.ft is not None and setup.features is not None, "run add_features(setup) first"
     ft, feats = setup.ft, setup.features
     month_starts = pd.date_range(setup.start.replace(day=1).normalize(), setup.end.normalize(), freq="MS")
     origins, preds = [], []
@@ -370,8 +655,18 @@ def backtest_ml(setup, make_model, name, stage="before_tuning", halflife_days=No
     print(f"done: {name}")
 
 
-def make_ridge(features, alpha=1.0, cat=("hour", "dow")):
-    """Ridge on the features: one-hot for the categorical ones, scaling for the others."""
+def make_ridge(features: list[str], alpha: float = 1.0, cat: Sequence[str] = ("hour", "dow")) -> Pipeline:
+    """Ridge on the features: one-hot for the categorical ones, scaling for the others.
+
+    Args:
+        features: Feature column names.
+        alpha: Ridge penalty.
+        cat: Categorical features (one-hot encoded).
+    Returns:
+        Unfitted scikit-learn pipeline.
+    Example:
+        model = make_ridge(VAL.features, alpha=1.0, cat=("hour", "dow"))
+    """
     cat = [c for c in cat if c in features]
     num = [c for c in features if c not in cat]
     pre = ColumnTransformer([("onehot", OneHotEncoder(handle_unknown="ignore"), cat),
@@ -379,15 +674,37 @@ def make_ridge(features, alpha=1.0, cat=("hour", "dow")):
     return make_pipeline(pre, Ridge(alpha=alpha))
 
 
-def make_histgb(features, loss="squared_error", cat=("hour", "dow")):
-    """HistGradientBoosting; the columns in `cat` are treated as categories."""
+def make_histgb(features: list[str], loss: str = "squared_error",
+                cat: Sequence[str] = ("hour", "dow")) -> HistGradientBoostingRegressor:
+    """HistGradientBoosting; the columns in `cat` are treated as categories.
+
+    Args:
+        features: Feature column names.
+        loss: Loss of the model ("squared_error", "absolute_error", ...).
+        cat: Categorical features.
+    Returns:
+        Unfitted HistGradientBoostingRegressor.
+    Example:
+        model = make_histgb(VAL.features, loss="absolute_error")
+    """
     return HistGradientBoostingRegressor(loss=loss, categorical_features=[features.index(c) for c in cat if c in features],
                                          random_state=0)
 
 
-def make_xgb(objective, base, **params):
-    """Returns a model factory for backtest_ml: settings = `base`, changed by `params` (used by the tuning).
-    XGBoost does not need the feature names, so the `features` argument is not used."""
+def make_xgb(objective: str, base: dict[str, Any], **params: Any) -> Callable[..., XGBRegressor]:
+    """A model factory for backtest_ml: settings = `base`, changed by `params` (used by the tuning).
+    XGBoost does not need the feature names, so the `features` argument of the factory is not used.
+
+    Args:
+        objective: XGBoost objective (e.g. "reg:absoluteerror").
+        base: Base settings of the model.
+        params: Settings that replace the base ones.
+    Returns:
+        Function features -> unfitted XGBRegressor.
+    Example:
+        factory = make_xgb("reg:absoluteerror", XGB_BASE, max_depth=4)
+        backtest_ml(VAL, factory, "XGBoost absolute error (lag features)")
+    """
     settings = {**base, **params}
     return lambda features=None: XGBRegressor(objective=objective, **settings, tree_method="hist", n_jobs=-1, random_state=0)
 
@@ -396,13 +713,28 @@ def make_xgb(objective, base, **params):
 # Step 7 — Neural networks
 # ====================================================================================================
 
-def lstm_windows(y, origins, lookback=168, hmax=168, n_mean=7):
+def lstm_windows(y: pd.Series, origins: np.ndarray, lookback: int = 168, hmax: int = 168,
+                 n_mean: int = 7) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Network inputs for forecasts made at the positions `origins` of the hourly series y.
     A forecast made at position p knows only y[:p]; its targets are y[p : p+hmax] (NaN where unknown).
-    All prices are divided by `level` (mean of the last `lookback` hours), so the network never sees the absolute
-    price level and does not go 'out of range' when prices rise from year to year."""
+    All prices are divided by `level` (mean of the last `lookback` hours), so the network never sees the
+    absolute price level.
+
+    Args:
+        y: Regular hourly price series (pandas Series with a DatetimeIndex).
+        origins: Positions of the forecast origins in y.
+        lookback: Hours of history the network reads.
+        hmax: Hours ahead.
+        n_mean: Days in the baseline "mean of the last days".
+    Returns:
+        x (history + hour / weekday signals), ctx (hour and weekday of the origin), base (baseline), tgt (targets) and
+        level, all scaled by the level.
+    Example:
+        pos = np.arange(1000, 1010)                       # positions of 10 origins in y
+        x, ctx, base, tgt, level = lstm_windows(y, pos, lookback=168, hmax=168)   # x: (10, 168, 5)
+    """
     vals, idx, n = y.to_numpy(float), y.index, len(y)
-    origins = np.asarray(origins)
+    origins = np.asarray(origins)                                                        # positions in y
     assert origins.min() >= max(lookback, 24 * ((hmax - 1) // 24 + n_mean)), "not enough history before the first origin"
     hour, dow = idx.hour.to_numpy(), idx.dayofweek.to_numpy()
     hist  = sliding_window_view(vals, lookback)[origins - lookback]                       # (n, lookback)
@@ -413,10 +745,10 @@ def lstm_windows(y, origins, lookback=168, hmax=168, n_mean=7):
     x = np.stack([(hist / level).clip(0, 5), np.sin(2*np.pi*hrs/24), np.cos(2*np.pi*hrs/24),
                   np.sin(2*np.pi*wd/7), np.cos(2*np.pi*wd/7)], axis=-1).astype("float32")        # (n, lookback, 5)
     rows = np.arange(len(origins))
-    ctx = np.zeros((len(origins), 31), dtype="float32")                                  # when the forecast is made: hour + weekday
+    ctx: np.ndarray = np.zeros((len(origins), 31), dtype="float32")                                  # when the forecast is made: hour + weekday
     ctx[rows, hour[origins]] = 1
     ctx[rows, 24 + dow[origins]] = 1
-    k = np.arange(hmax); m = k // 24 + 1                                                 # days back to the nearest known same hour
+    k = np.arange(hmax); m: np.ndarray = k // 24 + 1                                               # days back to the nearest known same hour
     pos = origins[:, None] + k[None, :]
     base = np.mean([vals[pos - 24 * (m[None, :] + j)] for j in range(n_mean)], axis=0) / level   # "mean of last 7 days"
     tgt = np.where(pos < n, vals[np.minimum(pos, n - 1)], np.nan) / level
@@ -424,17 +756,62 @@ def lstm_windows(y, origins, lookback=168, hmax=168, n_mean=7):
 
 
 class DirectLSTM(nn.Module):
-    def __init__(self, hidden=64, hmax=168, n_inputs=5, n_ctx=31):
+    def __init__(self, hidden: int = 64, hmax: int = 168, n_inputs: int = 5, n_ctx: int = 31) -> None:
+        """LSTM over the history + a dense head that adds a correction to the baseline for every lead hour.
+
+        Args:
+            hidden: Size of the LSTM state.
+            hmax: Hours ahead (outputs).
+            n_inputs: Inputs per history hour.
+            n_ctx: Size of the context vector (24 hours + 7 weekdays).
+        Returns:
+            None.
+        Example:
+            model = DirectLSTM(hidden=64, hmax=168, n_inputs=5, n_ctx=31)
+        """
         super().__init__()
         self.lstm = nn.LSTM(input_size=n_inputs, hidden_size=hidden, batch_first=True)
         self.head = nn.Sequential(nn.Linear(hidden + n_ctx, 128), nn.ReLU(), nn.Linear(128, hmax))
-    def forward(self, x, ctx, base):
+    def forward(self, x: torch.Tensor, ctx: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
+        """Forecast for a batch: baseline + learned correction.
+
+        Args:
+            x: History, shape (batch, lookback, n_inputs).
+            ctx: Context, shape (batch, n_ctx).
+            base: Baseline, shape (batch, hmax).
+        Returns:
+            Forecasts scaled by the level, shape (batch, hmax).
+        Example:
+            x, ctx, base, tgt, level = (torch.from_numpy(a) for a in lstm_windows(y, pos))
+            pred = model(x, ctx, base)        # calls forward; shape (len(pos), 168)
+        """
         out, _ = self.lstm(x)                                                    # (batch, lookback, hidden)
         return base + self.head(torch.cat([out[:, -1, :], ctx], dim=1))          # baseline + learned correction
 
 
-def lstm_train(model, y, train_origins, val_origins=None, epochs=40, lr=1e-3, patience=6, batch=128,
-               lookback=168, hmax=168, verbose=True):
+def lstm_train(model: DirectLSTM, y: pd.Series, train_origins: np.ndarray, val_origins: np.ndarray | None = None,
+               epochs: int = 40, lr: float = 1e-3, patience: int = 6, batch: int = 128,
+               lookback: int = 168, hmax: int = 168, verbose: bool = True) -> None:
+    """Train the network with Adam on the MAE (in price units); optional early stopping on validation origins.
+
+    Args:
+        model: The DirectLSTM network.
+        y: Regular hourly price series (pandas Series with a DatetimeIndex).
+        train_origins: Positions of the training origins in y.
+        val_origins: Positions of the validation origins; None = no early stopping.
+        epochs: Maximum number of epochs.
+        lr: Learning rate.
+        patience: Epochs without improvement before stopping.
+        batch: Batch size.
+        lookback: Hours of history.
+        hmax: Hours ahead.
+        verbose: Print the losses of every epoch.
+    Returns:
+        None (the model is trained in place; with early stopping the best weights are kept).
+    Example:
+        lstm_train(model, y, train_origins=np.arange(504, 8000, 24), val_origins=np.arange(8000, 8500, 24),
+                   epochs=40, lr=1e-3, patience=6, batch=128)
+    """
     x, ctx, base, tgt, level = [torch.from_numpy(a) for a in lstm_windows(y, train_origins, lookback, hmax)]
     dl = DataLoader(TensorDataset(x, ctx, base, tgt, level), batch_size=batch, shuffle=True)
     Xv = [torch.from_numpy(a) for a in lstm_windows(y, val_origins, lookback, hmax)] if val_origins is not None else None
@@ -459,16 +836,43 @@ def lstm_train(model, y, train_origins, val_origins=None, epochs=40, lr=1e-3, pa
     if best_state is not None: model.load_state_dict(best_state)
 
 
-def lstm_predict(model, y, origins, lookback=168, hmax=168):
+def lstm_predict(model: DirectLSTM, y: pd.Series, origins: np.ndarray, lookback: int = 168,
+                 hmax: int = 168) -> tuple[np.ndarray, np.ndarray]:
+    """Forecasts of the network for the given origins.
+
+    Args:
+        model: The DirectLSTM network.
+        y: Regular hourly price series (pandas Series with a DatetimeIndex).
+        origins: Positions of the forecast origins in y.
+        lookback: Hours of history.
+        hmax: Hours ahead.
+    Returns:
+        Forecasts scaled by the level, shape (origins, hmax), and the level of every origin (multiply to get prices).
+    Example:
+        pr, level = lstm_predict(model, y, np.arange(8784, 8808, 24))
+        prices = pr * level               # back to UAH/MWh
+    """
     x, ctx, base, tgt, level = lstm_windows(y, origins, lookback, hmax)
     model.eval()
     with torch.no_grad(): pr = model(torch.from_numpy(x), torch.from_numpy(ctx), torch.from_numpy(base)).numpy()
     return pr, level
 
 
-def lstm_full_fit(y, end, spec, verbose=True):
+def lstm_full_fit(y: pd.Series, end: TimeLike, spec: Spec, verbose: bool = True) -> DirectLSTM:
     """New network trained on the data before `end`; early stopping on the last `stop_months` months before `end`
-    (their targets never reach `end`). The seed is fixed here, so the result does not depend on what ran before."""
+    (their targets never reach `end`). The seed is fixed here, so the result does not depend on what ran before.
+
+    Args:
+        y: Regular hourly price series (pandas Series with a DatetimeIndex).
+        end: First hour that must not be used.
+        spec: LSTM settings (seed, hidden, lookback, hmax, epochs, lr, batch, patience, stride_train,
+            min_origin, stop_months, ft_epochs, ft_lr, refit).
+        verbose: Print the losses.
+    Returns:
+        The trained network.
+    Example:
+        model = lstm_full_fit(y, "2024-01-01", LSTM_SPEC, verbose=False)
+    """
     torch.manual_seed(spec["seed"]); np.random.seed(spec["seed"])
     idx, end = y.index, pd.Timestamp(end)
     p_end, p_stop = idx.searchsorted(end), idx.searchsorted(end - pd.DateOffset(months=spec["stop_months"]))
@@ -479,36 +883,84 @@ def lstm_full_fit(y, end, spec, verbose=True):
     return model
 
 
-def refit_dates(start, end, every="month"):
+def refit_dates(start: TimeLike, end: TimeLike, every: str = "month") -> pd.DatetimeIndex:
     """Dates of the LSTM refits from the month of `start` to `end`: the 1st of every month;
-    every="2 weeks" adds the 15th, every="1 week" adds the 8th, 15th and 22nd (always also on the 1st, like the other members)."""
-    start, end = pd.Timestamp(start), pd.Timestamp(end).normalize()
-    ms = pd.date_range(start.replace(day=1).normalize(), end, freq="MS")
+    every="2 weeks" adds the 15th, every="1 week" adds the 8th, 15th and 22nd.
+
+    Args:
+        start: First date (its month is the first one).
+        end: Last date.
+        every: "month", "2 weeks" or "1 week".
+    Returns:
+        DatetimeIndex of the refit dates.
+    Example:
+        refit_dates("2025-01-01", "2025-03-31", every="2 weeks")
+        # -> DatetimeIndex(["2025-01-01", "2025-01-15", "2025-02-01", "2025-02-15", "2025-03-01", "2025-03-15"])
+    """
+    t0, t1 = pd.Timestamp(start), pd.Timestamp(end).normalize()
+    ms = pd.date_range(t0.replace(day=1).normalize(), t1, freq="MS")
     days = [0] + {"month": [], "2 weeks": [14], "1 week": [7, 14, 21]}[every]
     dates = pd.DatetimeIndex(sorted(m + pd.Timedelta(days=d) for m in ms for d in days))
-    return dates[dates <= end]
+    return dates[dates <= t1]
 
 
-def lstm_finetune(model, y, end, spec):
+def lstm_finetune(model: DirectLSTM, y: pd.Series, end: TimeLike, spec: Spec) -> DirectLSTM:
     """A few more epochs on everything known before `end` (the refit). Seed fixed per refit date
-    (on the 1st of a month the same seed as before, so the monthly refit gives the same result)."""
-    end = pd.Timestamp(end)
-    torch.manual_seed(spec["seed"] + 12 * end.year + end.month + (0 if end.day == 1 else 500 + end.day))
-    lstm_train(model, y, np.arange(spec["min_origin"], y.index.searchsorted(end) - spec["hmax"] + 1, spec["stride_train"]),
+    (on the 1st of a month the same seed as before, so the monthly refit gives the same result).
+
+    Args:
+        model: The DirectLSTM network.
+        y: Regular hourly price series (pandas Series with a DatetimeIndex).
+        end: Refit date: only targets before it are used.
+        spec: LSTM settings (seed, hidden, lookback, hmax, epochs, lr, batch, patience, stride_train,
+            min_origin, stop_months, ft_epochs, ft_lr, refit).
+    Returns:
+        The same network, fine-tuned.
+    Example:
+        model = lstm_finetune(model, y, "2025-02-01", LSTM_SPEC)
+    """
+    t = pd.Timestamp(end)
+    torch.manual_seed(spec["seed"] + 12 * t.year + t.month + (0 if t.day == 1 else 500 + t.day))
+    lstm_train(model, y, np.arange(spec["min_origin"], y.index.searchsorted(t) - spec["hmax"] + 1, spec["stride_train"]),
                epochs=spec["ft_epochs"], lr=spec["ft_lr"], batch=spec["batch"], lookback=spec["lookback"], hmax=spec["hmax"],
                verbose=False)
     return model
 
 
-def backtest_lstm(setup, spec, stage="before_tuning", names=("LSTM direct (no refit)", "LSTM direct (monthly refit)"),
-                  verbose=True):
-    """Walk-forward backtest of the LSTM: one fit on the data before setup.start, then
-    (a) the same weights for the whole period (skipped when names[0] is None) and
-    (b) fine-tuning on the refit dates: the 1st of every month, or also the 15th with spec["refit"] = "2 weeks"."""
+def backtest_lstm(setup: Setup, spec: Spec, stage: str = "before_tuning",
+                  names: tuple[str | None, str] = ("LSTM direct (no refit)", "LSTM direct (monthly refit)"),
+                  verbose: bool = True) -> None:
+    """Walk-forward backtest of the LSTM: one fit on the data before setup.start, then (a) the same weights for the
+    whole period (skipped when names[0] is None) and (b) fine-tuning on the refit dates.
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        spec: LSTM settings (seed, hidden, lookback, hmax, epochs, lr, batch, patience, stride_train,
+            min_origin, stop_months, ft_epochs, ft_lr, refit).
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+        names: Result names of (a) without refit and (b) with refit; names[0] = None skips (a).
+        verbose: Print the losses of the first fit.
+    Returns:
+        None (the forecasts are registered in the setup).
+    Example:
+        backtest_lstm(VAL, LSTM_SPEC, "before_tuning", names=(None, "LSTM direct (monthly refit)"), verbose=False)
+    """
     y, idx = setup.y, setup.y.index
     all_o = np.arange(idx.searchsorted(setup.start), len(y), setup.stride)      # forecast origins (00:00)
     model = lstm_full_fit(y, setup.start, spec, verbose)
-    def to_table(o, pr, lv, h):                                    # back to prices; only origins whose whole horizon is known
+    def to_table(o: np.ndarray, pr: np.ndarray, lv: np.ndarray, h: int) -> pd.DataFrame: # back to prices; only origins whose whole horizon is known
+        """Back from scaled forecasts to prices, only origins whose whole horizon is known.
+
+        Args:
+            o: Positions of the origins.
+            pr: Scaled forecasts.
+            lv: Levels of the origins.
+            h: Hours ahead.
+        Returns:
+            Long forecasts table (see matrix_to_table).
+        Example:
+            table = to_table(o_all, pr_all, lv_all, 24)     # inside backtest_lstm, 1-day horizon
+        """
         keep = o + h <= len(y)
         return matrix_to_table(y, o[keep], np.clip(pr[keep, :h] * lv[keep], 0, None))
     if names[0] is not None:
@@ -529,13 +981,33 @@ def backtest_lstm(setup, spec, stage="before_tuning", names=("LSTM direct (no re
     print("done:", ", ".join(n for n in names if n))
 
 
-def mae_by_hour(setup, name, hname="1 day", stage="before_tuning"):
+def mae_by_hour(setup: Setup, name: str, hname: str = "1 day", stage: str = "before_tuning") -> pd.Series:
+    """MAE of one model by hour of the day.
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        name: Name of the model.
+        hname: Horizon.
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+    Returns:
+        Series: hour (0 - 23) -> MAE.
+    Example:
+        mae_by_hour(VAL, "Naive seasonal 24", "1 day", "before_tuning")     # -> Series of 24 values
+    """
     d = setup.pred_store[(stage, name, hname)]
     return (d["y_pred"] - d["y_true"]).abs().groupby(d["timestamp"].dt.hour).mean()
 
 
-def member_label(m):
-    """Short label of a model for the name of an ensemble."""
+def member_label(m: str) -> str:
+    """Short label of a model for the name of an ensemble.
+
+    Args:
+        m: Full name of the model.
+    Returns:
+        The short label.
+    Example:
+        member_label("Mean of last 7 days (same hour)")     # -> "7-day mean"
+    """
     if m.startswith("Naive seasonal"): return "naive " + m.split()[-1]
     r = re.match(r"(Mean|Median) of last (\d+) days", m)
     if r: return f"{r.group(2)}-day {r.group(1).lower()}"
@@ -544,14 +1016,38 @@ def member_label(m):
     return m
 
 
-def ens_name(members, how="mean", tuned=False):
-    """E.g. 'Ensemble: mean of 4 (naive 24 + 7-day mean + Ridge + XGBoost)': the name lists all members."""
+def ens_name(members: Sequence[str], how: str = "mean", tuned: bool = False) -> str:
+    """Name of an ensemble that lists all members, e.g. 'Ensemble: mean of 3 (naive 24 + XGBoost + LSTM)'.
+
+    Args:
+        members: Names of the member models.
+        how: "mean" or "median".
+        tuned: Add "(tuned)" to the name.
+    Returns:
+        The name.
+    Example:
+        ens_name(["Naive seasonal 24", "XGBoost absolute error (lag features)", "LSTM direct (monthly refit)"], "median")
+        # -> "Ensemble: median of 3 (naive 24 + XGBoost + LSTM)"
+    """
     return f"Ensemble{' (tuned)' if tuned else ''}: {how} of {len(members)} ({' + '.join(member_label(m) for m in members)})"
 
 
-def ensemble(setup, members, new_name, stage="before_tuning", how="mean"):
+def ensemble(setup: Setup, members: Sequence[str], new_name: str, stage: str = "before_tuning", how: str = "mean") -> None:
     """Combine already computed forecasts: plain average (how="mean") or median (how="median").
-    The members are remembered in setup.ensembles, so the same ensemble can be rebuilt on the test year."""
+    The members are remembered in setup.ensembles, so the same ensemble can be rebuilt on the test year.
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        members: Names of the member models.
+        new_name: Name of the ensemble.
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+        how: "mean" or "median".
+    Returns:
+        None (the ensemble is registered in the setup).
+    Example:
+        ensemble(VAL, ["Naive seasonal 24", "XGBoost absolute error (lag features)", "LSTM direct (monthly refit)"],
+                 "Ensemble: median of 3 (naive 24 + XGBoost + LSTM)", "before_tuning", how="median")
+    """
     for hn in setup.horizons:
         base = setup.pred_store[(stage, members[0], hn)].copy()
         preds = pd.concat([setup.pred_store[(stage, m, hn)].set_index(["origin", "step"])["y_pred"] for m in members], axis=1)
@@ -562,8 +1058,19 @@ def ensemble(setup, members, new_name, stage="before_tuning", how="mean"):
     print("done:", new_name)
 
 
-def member_matrix(setup, members, stage="before_tuning"):
-    """One table per horizon: rows = (origin, step), columns = models; plus the actual values."""
+def member_matrix(setup: Setup, members: Sequence[str], stage: str = "before_tuning") -> MemberData:
+    """One table per horizon: rows = (origin, step), columns = models; plus the actual values.
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        members: Names of the models.
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+    Returns:
+        {horizon: (forecasts table, actual prices)}.
+    Example:
+        DATA = member_matrix(VAL, POOL, "before_tuning")
+        P, y_true = DATA["1 day"]
+    """
     data = {}
     for hn in setup.horizons:
         P = pd.concat([setup.pred_store[(stage, m, hn)].set_index(["origin", "step"])["y_pred"] for m in members], axis=1, keys=members)
@@ -572,32 +1079,86 @@ def member_matrix(setup, members, stage="before_tuning"):
     return data
 
 
-def ens_mae(data, members, how="mean", hname="1 day", mask=None):
-    """MAE of the ensemble of `members` at one horizon (optionally only for the origins selected by `mask`)."""
+def ens_mae(data: MemberData, members: Sequence[str], how: str = "mean", hname: str = "1 day",
+            mask: OriginMask | None = None) -> float:
+    """MAE of the ensemble of `members` at one horizon (optionally only for the origins selected by `mask`).
+
+    Args:
+        data: Output of member_matrix.
+        members: Names of the members.
+        how: "mean" or "median".
+        hname: Horizon.
+        mask: Function origins -> True / False; None = all origins.
+    Returns:
+        The MAE.
+    Example:
+        ens_mae(DATA, ["Naive seasonal 24", "LSTM direct (monthly refit)"], "median", "1 day",
+                mask=lambda o: o.month <= 6)          # only forecasts made in January - June
+    """
     P, y = data[hname]
     e = (getattr(P[list(members)], how)(axis=1) - y).abs()
     if mask is not None: e = e[mask(e.index.get_level_values("origin"))]
     return float(e.mean())
 
 
-def rank_models(data, pool, hname="1 day", mask=None):
-    """The models of the pool, best first (lowest MAE at `hname`)."""
+def rank_models(data: MemberData, pool: Iterable[str], hname: str = "1 day", mask: OriginMask | None = None) -> list[str]:
+    """The models of the pool, best first (lowest MAE at `hname`).
+
+    Args:
+        data: Output of member_matrix.
+        pool: Names of the models.
+        hname: Horizon.
+        mask: Function origins -> True / False; None = all origins.
+    Returns:
+        Names of the models, best first.
+    Example:
+        ranked = rank_models(DATA, POOL, "1 day")      # -> best model first
+    """
     return sorted(pool, key=lambda m: ens_mae(data, [m], "mean", hname, mask))
 
 
-def best_model(setup, names, stage="before_tuning", hname="1 day"):
-    """The model with the lowest MAE at `hname` (day ahead) among `names`."""
+def best_model(setup: Setup, names: Sequence[str], stage: str = "before_tuning", hname: str = "1 day") -> str:
+    """The model with the lowest MAE at `hname` (day ahead) among `names`.
+
+    Args:
+        setup: The backtest setup (data, first origin, horizons, stores for forecasts and metrics).
+        names: Candidate models.
+        stage: Backtest stage the results belong to ("before_tuning", "tuning", "after_tuning", "test").
+        hname: Horizon.
+    Returns:
+        Name of the best model.
+    Example:
+        BEST = best_model(VAL, CANDIDATES, "before_tuning", "1 day")
+    """
     t = results_table(setup, stage, "MAE")
     return t.loc[[n for n in names if n in t.index], hname].idxmin()
 
 
-def weekly_plots(d, actual, horizon="1 day", year=None, title="", label="", pdf_file=None,
-                 weeks_per_figure=6, ncols=2, first_week=1, last_week=None, show=True):
+def weekly_plots(d: pd.DataFrame, actual: pd.Series, horizon: str = "1 day", year: int | None = None, title: str = "",
+                 label: str = "", pdf_file: str | Path | None = None, weeks_per_figure: int = 6, ncols: int = 2,
+                 first_week: int = 1, last_week: int | None = None, show: bool = True) -> None:
     """Actual prices vs forecasts, one panel per calendar week (Monday - Sunday) of `year`.
-    d        : forecasts table (origin, step, timestamp, y_pred, optional model)
-    actual   : the hourly price series (pandas Series)
-    year     : default = the year of the first forecast
-    pdf_file : if given, all weeks are also saved to this PDF"""
+
+    Args:
+        d: Forecasts table (origin, step, timestamp, y_pred, optional model).
+        actual: The hourly price series.
+        horizon: "1 day": rolling day-ahead forecasts; otherwise the forecast made on Monday 00:00 for the
+            whole week.
+        year: Year shown; None = the year of the first forecast.
+        title: Start of the figure titles.
+        label: Text in brackets in the titles (and the model name if `d` has no model column).
+        pdf_file: If given, all weeks are also saved to this PDF.
+        weeks_per_figure: Weeks in one figure.
+        ncols: Panels per row.
+        first_week: First week shown.
+        last_week: Last week shown; None = the last week of the year.
+        show: Show the figures (False = only the PDF).
+    Returns:
+        None.
+    Example:
+        weekly_plots(FINAL_TEST["1 day"], y, "1 day", year=2025, title="2025 test", label="final model",
+                     pdf_file="predictions/weekly_plots_2025.pdf", first_week=1, last_week=4)
+    """
     model_name = d["model"].iloc[0] if "model" in d else label
     year = d["timestamp"].iloc[0].year if year is None else year
     first_day, last_day = pd.Timestamp(f"{year}-01-01"), pd.Timestamp(f"{year}-12-31")
@@ -650,18 +1211,41 @@ def weekly_plots(d, actual, horizon="1 day", year=None, title="", label="", pdf_
 # Step 8 — Residual analysis and tuning
 # ====================================================================================================
 
-def pick_with_margin(table, current, score, margin):
-    """The variant with the lowest score, but only if it beats `current` by more than `margin` (0.01 = 1 %);
-    otherwise `current` is kept. Returns the choice and the table with the gain of every variant vs `current`."""
+def pick_with_margin(table: pd.DataFrame, current: Hashable, score: str, margin: float) -> tuple[Hashable, pd.DataFrame]:
+    """The variant with the lowest score, but only if it beats `current` by more than `margin`;
+    otherwise `current` is kept (the 1 % rule).
+
+    Args:
+        table: Variants (index) with their scores.
+        current: Index of the current variant.
+        score: Column with the score (lower = better).
+        margin: Required improvement (0.01 = 1 %).
+    Returns:
+        The chosen variant and the table with the gain of every variant vs `current`, %.
+    Example:
+        choice, table = pick_with_margin(t_xgb, "XGBoost (current)", "best model MAE", margin=0.01)
+    """
     table = table.copy()
     table["gain vs current, %"] = 100 * (1 - table[score] / table.loc[current, score])
     best = table[score].idxmin()
     return (best if table.loc[best, "gain vs current, %"] > 100 * margin else current), table
 
 
-def xgb_trial(params, data, max_trees=600, early_stop=30):
-    """One XGBoost fit with early stopping. Returns the settings, the number of trees, the MAE of XGBoost alone
-    and the 1-day MAE of the best model with this XGBoost inside (the score used to choose)."""
+def xgb_trial(params: dict[str, Any], data: dict[str, Any], max_trees: int = 600, early_stop: int = 30) -> dict[str, Any]:
+    """One XGBoost fit with early stopping, scored by the 1-day MAE of the best model with this XGBoost inside.
+
+    Args:
+        params: XGBoost settings to try.
+        data: fit / stop / score tables, features, the other members' forecasts, member names, the XGBoost
+            slot and "how".
+        max_trees: Maximum number of trees.
+        early_stop: Stop after this many rounds without improvement.
+    Returns:
+        The settings, the number of trees, the MAE of XGBoost alone and the MAE of the best model.
+    Example:
+        xgb_trial({"learning_rate": 0.05, "max_depth": 5, "subsample": 0.8}, XGB_DATA, max_trees=600, early_stop=30)
+        # -> {"learning_rate": 0.05, ..., "n_estimators": 212, "XGBoost alone MAE": ..., "best model MAE": ...}
+    """
     feats, sc = data["features"], data["score"]
     model = XGBRegressor(objective="reg:absoluteerror", n_estimators=max_trees, early_stopping_rounds=early_stop,
                          tree_method="hist", n_jobs=-1, random_state=0, **params)
@@ -674,8 +1258,16 @@ def xgb_trial(params, data, max_trees=600, early_stop=30):
             "XGBoost alone MAE": float(np.abs(pred - y).mean()), "best model MAE": float(np.abs(ens - y).mean())}
 
 
-def clean_params(row):
-    """The settings of one trial as plain Python numbers (they are saved to final_config.json in Step 11)."""
+def clean_params(row: pd.Series | dict[str, Any]) -> dict[str, int | float]:
+    """The settings of one trial as plain Python numbers (they are saved to final_config.json in Step 11).
+
+    Args:
+        row: One trial (row of the search table).
+    Returns:
+        {setting: int or float}.
+    Example:
+        clean_params(rs.iloc[0])     # -> {"learning_rate": 0.05, "max_depth": 5, ..., "n_estimators": 212}
+    """
     keys = ["learning_rate", "max_depth", "min_child_weight", "subsample", "colsample_bytree", "gamma", "reg_alpha", "reg_lambda", "n_estimators"]
     return {k: int(row[k]) if k in ("max_depth", "n_estimators") else float(row[k]) for k in keys}
 
@@ -684,11 +1276,34 @@ def clean_params(row):
 # Step 9 — Final test on 2025
 # ====================================================================================================
 
-def monthly_hourly_quality(forecasts, title="", show=True, metrics=("MAE", "nMAE, %", "RMSE", "mean error", "sMAPE, %")):
-    """Quality of a forecasts table (timestamp, y_true, y_pred) by month x hour of the day (+ 'All' row / column).
-    Returns the long table and one wide table per metric."""
-    def aggregate(d, keys):
-        """Metrics for every group of `keys`; e = actual - forecast (> 0: the forecast was too low)."""
+def monthly_hourly_quality(forecasts: pd.DataFrame, title: str = "", show: bool = True,
+                           metrics: Sequence[str] = ("MAE", "nMAE, %", "RMSE", "mean error", "sMAPE, %")
+                           ) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """Quality of a forecasts table by month x hour of the day (+ 'All' row / column).
+
+    Args:
+        forecasts: Table with timestamp, y_true, y_pred.
+        title: Text shown with the tables.
+        show: Show a coloured table for every metric.
+        metrics: Metrics to compute.
+    Returns:
+        The long table and one wide table (month x hour) per metric.
+    Example:
+        long, tables = monthly_hourly_quality(FINAL_TEST["1 day"], "final model, 1 day ahead, 2025", show=True,
+                                             metrics=("MAE", "nMAE, %", "mean error"))
+        tables["MAE"]               # rows = month, columns = hour of day
+    """
+    def aggregate(d: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
+        """Metrics for every group of `keys`; e = actual - forecast (> 0: the forecast was too low).
+
+        Args:
+            d: Forecasts table.
+            keys: Columns to group by ([] = one group with all rows).
+        Returns:
+            One metrics row per group.
+        Example:
+            aggregate(d, ["Month", "Hour"])     # inside monthly_hourly_quality
+        """
         d = d.assign(e=d["y_true"] - d["y_pred"])
         d = d.assign(ae=d["e"].abs(), se=d["e"] ** 2, sm=200 * d["e"].abs() / (d["y_true"].abs() + d["y_pred"].abs()))
         if not keys:
@@ -728,14 +1343,44 @@ def monthly_hourly_quality(forecasts, title="", show=True, metrics=("MAE", "nMAE
 # Step 10 — Previous-day rule for very low prices
 # ====================================================================================================
 
-def mae_of(d, col, mask=None):
+def mae_of(d: pd.DataFrame, col: str, mask: pd.Series | np.ndarray | None = None) -> float:
+    """MAE of one forecast column.
+
+    Args:
+        d: Table with y_true and the forecast column.
+        col: Forecast column.
+        mask: Rows to use; None = all rows.
+    Returns:
+        The MAE.
+    Example:
+        mae_of(d, "base", mask=d["flagged"])     # MAE of the base forecast on the flagged hours
+    """
     e = (d["y_true"] - d[col]).abs()
     return (e if mask is None else e[mask]).mean()
 
 
-def swp_mae(d, col):
+def swp_mae(d: pd.DataFrame, col: str) -> float:
+    """MAE of the daily solar-weighted price (weights = sin of the sun elevation).
+
+    Args:
+        d: Table with timestamp, elev (sun elevation, degrees), y_true and the forecast column.
+        col: Forecast column.
+    Returns:
+        The MAE over days.
+    Example:
+        swp_mae(d, "final")
+    """
     w = np.clip(np.sin(np.radians(d["elev"].to_numpy())), 0, None); day = d["timestamp"].dt.normalize().to_numpy()
-    def daily(v):
+    def daily(v: np.ndarray) -> np.ndarray:
+        """Solar-weighted mean of `v` for every day.
+
+        Args:
+            v: Hourly values.
+        Returns:
+            One value per day.
+        Example:
+            daily(d["y_true"].to_numpy())     # inside swp_mae
+        """
         x = pd.DataFrame({"v": v * w, "w": w, "d": day}).groupby("d").sum(); return (x["v"] / x["w"]).to_numpy()
     a, f = daily(d["y_true"].to_numpy()), daily(d[col].to_numpy()); ok = ~np.isnan(a) & ~np.isnan(f)
     return np.abs(a - f)[ok].mean()
@@ -745,9 +1390,22 @@ def swp_mae(d, col):
 # The frozen final method: training and forecasts (used by 4_2026_testing.ipynb)
 # ====================================================================================================
 
-def to_hourly(path, target="DAM price", date_col="Date", hour_col="Start hour", verbose=True):
-    """Prices file (date column, start hour column, ..., target) -> regular hourly pandas Series.
-    Duplicated hours: the last row is kept. Missing hours (e.g. the summer-time change) are interpolated."""
+def to_hourly(path: str | Path, target: str = "DAM price", date_col: str = "Date", hour_col: str = "Start hour",
+              verbose: bool = True) -> pd.Series:
+    """Prices file (date column, start hour column, ..., target) -> regular hourly Series.
+    Duplicated hours: the last row is kept. Missing hours (e.g. the summer-time change) are interpolated.
+
+    Args:
+        path: CSV file.
+        target: Price column.
+        date_col: Date column.
+        hour_col: Start-hour column.
+        verbose: Print a short report.
+    Returns:
+        Regular hourly price series.
+    Example:
+        y = to_hourly("prices.csv", target="DAM price", date_col="Date", hour_col="Start hour")
+    """
     raw = pd.read_csv(path)
     raw["timestamp"] = pd.to_datetime(raw[date_col].astype(str) + " " + raw[hour_col].astype(str))
     raw = raw.dropna(subset=[target]).sort_values("timestamp")
@@ -762,24 +1420,55 @@ def to_hourly(path, target="DAM price", date_col="Date", hour_col="Start hour", 
     return full.interpolate()
 
 
-def complete_days(y):
-    """Cut an incomplete last day (the last hour must be 23:00)."""
+def complete_days(y: pd.Series) -> pd.Series:
+    """Cut an incomplete last day (the last hour must be 23:00).
+
+    Args:
+        y: Regular hourly price series (pandas Series with a DatetimeIndex).
+    Returns:
+        The series up to the last complete day.
+    Example:
+        y = complete_days(y)     # data until 10.12.2026 14:00 -> until 09.12.2026 23:00
+    """
     return y if y.index[-1].hour == 23 else y[: y.index[-1].normalize() - pd.Timedelta(hours=1)]
 
 
-def member_title(col, spec):
-    """Readable name of a member for the tables."""
+def member_title(col: str, spec: Spec) -> str:
+    """Readable name of a member for the tables.
+
+    Args:
+        col: Column name of the member.
+        spec: Settings of the member (from final_config.json).
+    Returns:
+        The name.
+    Example:
+        member_title("lstm", cfg["members"]["lstm"])     # -> "LSTM"
+    """
     if spec["kind"] == "naive":  return "Naive 24 (yesterday)"
     if spec["kind"] == "window": return f"{spec['stat'].capitalize()} of last {spec['n']} days"
     if spec["kind"] == "ridge":  return f"Ridge (alpha {spec['alpha']:g})" + (f", half-life {spec['halflife']}d" if spec.get("halflife") else "")
     return {"xgb": "XGBoost", "lstm": "LSTM"}.get(spec["kind"], col)
 
 
-def train_models(y, cfg, previous=None, verbose=False, lstm_only=False):
-    """Train the learned members on all history in y (hourly Series): Ridge / XGBoost from scratch;
-    the LSTM is fine-tuned from `previous` (the models of the month before, as in the backtest) or, without it,
-    trained from scratch and then fine-tuned. Returns a dict with the fitted members and the settings used.
-    lstm_only=True (with `previous`): only the LSTM is fine-tuned, the other members are kept (refits between the 1sts)."""
+def train_models(y: pd.Series, cfg: Config, previous: Models | None = None, verbose: bool = False,
+                 lstm_only: bool = False) -> Models:
+    """Train the learned members on all history in y: Ridge / XGBoost from scratch; the LSTM is fine-tuned from
+    `previous` (the models of the month before, as in the backtest) or, without it, trained from scratch and
+    then fine-tuned.
+
+    Args:
+        y: Hourly price series; all of it is used for training.
+        cfg: The frozen final method, as read by load_config (members, combine rule, rule /3 settings, ...).
+        previous: Models of the previous refit; None = train the LSTM from scratch.
+        verbose: Print the LSTM losses.
+        lstm_only: With `previous`: fine-tune only the LSTM and keep the other members (refits between the
+            1sts).
+    Returns:
+        {fitted: members, features, cfg, trained_until, n_rows, all_trained_until}.
+    Example:
+        models = train_models(y[: "2025-12-31 23:00"], cfg)          # first fit before 2026
+        models = train_models(y[: "2026-01-31 23:00"], cfg, previous=models)   # monthly refit
+    """
     y = y.asfreq("h")
     cutoff = y.index[-1] + pd.Timedelta(hours=1)
     if lstm_only and previous is not None:
@@ -811,9 +1500,18 @@ def train_models(y, cfg, previous=None, verbose=False, lstm_only=False):
             "all_trained_until": y.index[-1]}                 # last time ALL members were trained
 
 
-def member_forecasts(models, ft, y_ext):
+def member_forecasts(models: Models, ft: pd.DataFrame, y_ext: pd.Series) -> pd.DataFrame:
     """Forecasts of all members for the rows of a feature table (price units, clipped at 0 as in the backtest).
-    y_ext = the price series the table was built from (the LSTM reads its history from it)."""
+
+    Args:
+        models: Output of train_models.
+        ft: Feature table of the forecast origins.
+        y_ext: The price series the table was built from (the LSTM reads its history from it).
+    Returns:
+        Table: timestamp -> one column per member.
+    Example:
+        members = member_forecasts(models, ft, ext)     # columns: naive24, xgb, lstm
+    """
     cfg, lvl, out = models["cfg"], ft["level"].to_numpy(), {}
     for col, spec in cfg["members"].items():
         kind = spec["kind"]
@@ -833,9 +1531,24 @@ def member_forecasts(models, ft, y_ext):
     return pd.DataFrame(out, index=pd.DatetimeIndex(ft["target_ts"], name="timestamp"))
 
 
-def final_forecast(members, steps, prev_price, combine="median", low_rule=True, low_price=100.0, divisor=3):
-    """Combine the members, then the previous-day rule (only where the previous day is known: step <= 24).
-    Returns a table with step, forecast, forecast_base, rule_flag and the members."""
+def final_forecast(members: pd.DataFrame, steps: Sequence[int] | pd.Series | np.ndarray, prev_price: np.ndarray,
+                   combine: str = "median", low_rule: bool = True, low_price: float = 100.0,
+                   divisor: float = 3) -> pd.DataFrame:
+    """Combine the members, then apply the previous-day rule (only where the previous day is known: step <= 24).
+
+    Args:
+        members: Forecasts of the members (output of member_forecasts).
+        steps: Lead hour of every row.
+        prev_price: Price of the same hour the day before, for every row.
+        combine: "median" or "mean".
+        low_rule: Apply the rule /3.
+        low_price: Prices below this value (UAH/MWh) count as near-zero.
+        divisor: The forecast of a flagged hour is divided by this.
+    Returns:
+        Table with step, forecast, forecast_base, rule_flag and the members.
+    Example:
+        fc = final_forecast(members, ft["step"], prev, combine="median", low_rule=True, low_price=100.0, divisor=3)
+    """
     out = pd.DataFrame({"step": np.asarray(steps), "forecast_base": getattr(members, combine)(axis=1).to_numpy()},
                        index=members.index)
     out = pd.concat([out, members], axis=1)
@@ -844,8 +1557,18 @@ def final_forecast(members, steps, prev_price, combine="median", low_rule=True, 
     return out[["step", "forecast", "forecast_base", "rule_flag"] + list(members.columns)]
 
 
-def check_new_data(y, new_from="2026-01-01", low_price=100.0):
-    """Quick sanity report of the hourly series, with a look at the part after `new_from`."""
+def check_new_data(y: pd.Series, new_from: TimeLike = "2026-01-01", low_price: float = 100.0) -> None:
+    """Quick sanity report of the hourly series, with a look at the part after `new_from`.
+
+    Args:
+        y: Regular hourly price series (pandas Series with a DatetimeIndex).
+        new_from: Start of the new data.
+        low_price: Prices below this value (UAH/MWh) count as near-zero.
+    Returns:
+        None (prints the report).
+    Example:
+        check_new_data(y, "2026-01-01", low_price=100.0)
+    """
     new_from = pd.Timestamp(new_from)
     old, new = y[y.index < new_from], y[y.index >= new_from]
     print(f"series: {y.index[0]} .. {y.index[-1]}  ({len(y):,} hours)")
@@ -864,8 +1587,16 @@ def check_new_data(y, new_from="2026-01-01", low_price=100.0):
         print(f"WARNING: new prices are above the old maximum ({cap:,.0f}) - the market cap may have changed")
 
 
-def load_config(path="final_config.json"):
-    """The frozen settings of the final method saved by Step 11 of 3_tuning_and_test.ipynb."""
+def load_config(path: str | Path = "final_config.json") -> Config:
+    """The frozen settings of the final method saved by Step 11 of 3_tuning_and_test.ipynb.
+
+    Args:
+        path: The JSON file.
+    Returns:
+        The settings as a dict.
+    Example:
+        cfg = load_config("final_config.json")
+    """
     return json.loads(Path(path).read_text())
 
 
@@ -873,15 +1604,28 @@ def load_config(path="final_config.json"):
 # Test of a new year (4_2026_testing.ipynb)
 # ====================================================================================================
 
-HORIZON_HOURS = {"1 day": 24, "3 days": 72, "7 days": 168}
+HORIZON_HOURS: dict[str, int] = {"1 day": 24, "3 days": 72, "7 days": 168}
 
 
-def year_backtest(y, cfg, year, folder="predictions/yearly", rerun=False, verbose=False):
+def year_backtest(y: pd.Series, cfg: Config, year: int, folder: str | Path = "predictions/yearly", rerun: bool = False,
+                  verbose: bool = False) -> pd.DataFrame:
     """Walk-forward backtest of the frozen final method on one calendar year, with the protocol of the 2025 test:
-    the models are first trained on the data before 1 January (the LSTM from scratch), refitted on the 1st of every
-    month, and a 168-hour forecast is made every day at 00:00. Only data up to the end of `year` are used, so the year
-    is judged exactly like the test year 2025. Saved to folder/final_<year>.csv.gz and loaded from there (rerun=False),
-    unless new days were added to the data of that year: then the year is computed again."""
+    trained on the data before 1 January (the LSTM from scratch), refitted on the 1st of every month, a 168-hour
+    forecast every day at 00:00. Saved to folder/final_<year>.csv.gz and loaded from there, unless new days of
+    that year were added: then the year is computed again.
+
+    Args:
+        y: Hourly price series (only data up to the end of `year` are used).
+        cfg: The frozen final method, as read by load_config (members, combine rule, rule /3 settings, ...).
+        year: Calendar year.
+        folder: Folder of the saved backtests.
+        rerun: Compute again even if a saved file exists.
+        verbose: Print every refit.
+    Returns:
+        Backtest table: origin, step, timestamp, y_true, naive24, the members, forecast_base, rule_flag, forecast.
+    Example:
+        res_2026 = year_backtest(y, cfg, 2026, folder="predictions/yearly", rerun=False, verbose=True)
+    """
     path = Path(folder) / f"final_{year}.csv.gz"
     y_year = complete_days(y[: pd.Timestamp(f"{year}-12-31 23:00")])
     if path.exists() and not rerun:
@@ -925,9 +1669,18 @@ def year_backtest(y, cfg, year, folder="predictions/yearly", rerun=False, verbos
     return res
 
 
-def compare_with_saved(res, path):
+def compare_with_saved(res: pd.DataFrame, path: str | Path) -> dict[str, int | float | bool]:
     """Does the backtest reproduce a saved one (Step 10 files of part 3: columns base, flagged, final)?
-    Returns the largest differences of the base forecast and the final forecast, and whether the flags agree."""
+
+    Args:
+        res: Backtest table from year_backtest.
+        path: Saved file of part 3.
+    Returns:
+        Compared rows, saved rows, largest differences of the base and final forecasts, and whether the flags agree.
+    Example:
+        compare_with_saved(res_2025, "predictions/final_model_2025.csv.gz")
+        # -> {"compared rows": 60312, ..., "max |final - saved final|": 0.0, "flags equal": True}
+    """
     saved = pd.read_csv(path, parse_dates=["origin", "timestamp"])
     m = saved.merge(res, on=["origin", "step"], how="inner")
     return {"compared rows": len(m), "saved rows": len(saved),
@@ -936,9 +1689,21 @@ def compare_with_saved(res, path):
             "flags equal": bool((m["rule_flag"].astype(bool) == m["flagged"].astype(bool)).all())}
 
 
-def market_stats(y, years, low_price=100.0, months=None):
+def market_stats(y: pd.Series, years: Iterable[int], low_price: float = 100.0,
+                 months: Sequence[int] | None = None) -> pd.DataFrame:
     """How the market looks in every year: price level and spread, near-zero hours, the cap, the daily shape,
-    and how far "yesterday" is from today (the MAE of naive 24 on all hours). months = only these months (1-12)."""
+    and how far "yesterday" is from today (the MAE of naive 24 on all hours).
+
+    Args:
+        y: Regular hourly price series (pandas Series with a DatetimeIndex).
+        years: Years to describe.
+        low_price: Prices below this value (UAH/MWh) count as near-zero.
+        months: Use only these calendar months (1 - 12); None = all months.
+    Returns:
+        Table: statistics (rows) x years (columns).
+    Example:
+        MARKET = market_stats(y, [2022, 2023, 2024, 2025, 2026], low_price=100.0, months=range(1, 12))
+    """
     rows = {}
     for yr in years:
         s = y.loc[str(yr)] if months is None else y.loc[str(yr)][y.loc[str(yr)].index.month.isin(months)]
@@ -958,13 +1723,35 @@ def market_stats(y, years, low_price=100.0, months=None):
     return pd.DataFrame(rows)
 
 
-def _months_mask(res, months):
+def _months_mask(res: pd.DataFrame, months: Sequence[int] | None) -> pd.Series:
+    """Rows of the backtest table that lie in `months`.
+
+    Args:
+        res: Backtest table.
+        months: Use only these calendar months (1 - 12); None = all months.
+    Returns:
+        Boolean Series, one value per row.
+    Example:
+        res_2025[_months_mask(res_2025, [1, 2])]     # only January and February
+    """
     return pd.Series(True, index=res.index) if months is None else res["timestamp"].dt.month.isin(months)
 
 
-def skill_table(results, horizons=None, months=None):
-    """For every year and horizon: MAE of naive 24, of the final model without and with the rule, and how much
-    better the final model is than naive 24 (%). results = {year: backtest table}; months = only these months."""
+def skill_table(results: Results, horizons: dict[str, int] | None = None,
+                months: Sequence[int] | None = None) -> pd.DataFrame:
+    """For every year and horizon: MAE of naive 24 and of the final model without and with the rule, and the gain
+    over naive 24 (%).
+
+    Args:
+        results: Backtest tables of the final method: {year: table with origin, step, timestamp, y_true,
+            naive24, forecast, ...}.
+        horizons: {name: hours}; None = 1, 3 and 7 days.
+        months: Use only these calendar months (1 - 12); None = all months.
+    Returns:
+        Table with rows (year, horizon).
+    Example:
+        SKILL = skill_table({2025: res_2025, 2026: res_2026}, horizons={"1 day": 24}, months=range(1, 12))
+    """
     horizons = horizons or HORIZON_HOURS
     rows = []
     for yr, res in results.items():
@@ -981,10 +1768,21 @@ def skill_table(results, horizons=None, months=None):
     return pd.DataFrame(rows).set_index(["year", "horizon"])
 
 
-def member_skill(results, cfg, horizons=None, months=None):
+def member_skill(results: Results, cfg: Config, horizons: dict[str, int] | None = None,
+                 months: Sequence[int] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Every model of the ensemble separately and the ensemble itself, for every year and horizon.
-    Returns two tables (rows = year, horizon; columns = models): the MAE and the gain over naive 24 (%).
-    Columns: naive 24, the other members, the ensemble without the rule and the ensemble with the rule (= final)."""
+
+    Args:
+        results: Backtest tables of the final method: {year: table with origin, step, timestamp, y_true,
+            naive24, forecast, ...}.
+        cfg: The frozen final method, as read by load_config (members, combine rule, rule /3 settings, ...).
+        horizons: {name: hours}; None = 1, 3 and 7 days.
+        months: Use only these calendar months (1 - 12); None = all months.
+    Returns:
+        Two tables (rows = year, horizon; columns = models): the MAE and the gain over naive 24 (%).
+    Example:
+        MEM_MAE, MEM_GAIN = member_skill(RESULTS, cfg, months=range(1, 12))
+    """
     horizons = horizons or HORIZON_HOURS
     cols = {"naive24": "Naive 24", **{c: member_title(c, s) for c, s in cfg["members"].items() if c != "naive24"},
             "forecast_base": f"Ensemble ({cfg['combine']})", "forecast": f"Ensemble + rule /{cfg['divisor']}"}
@@ -999,9 +1797,20 @@ def member_skill(results, cfg, horizons=None, months=None):
     idx = lambda t: t.rename_axis(["year", "horizon"])
     return idx(pd.DataFrame(mae).T), idx(pd.DataFrame(gain).T)
 
-def monthly_skill(results, low_price=100.0, h=24):
-    """Month by month (forecasts up to `h` hours ahead): mean price, share of near-zero hours, MAE of naive 24 and
-    of the final model, and the gain over naive 24 (%)."""
+def monthly_skill(results: Results, low_price: float = 100.0, h: int = 24) -> pd.DataFrame:
+    """Month by month: mean price, share of near-zero hours, MAE of naive 24 and of the final model, the gain
+    over naive 24 (%) and the number of flagged hours.
+
+    Args:
+        results: Backtest tables of the final method: {year: table with origin, step, timestamp, y_true,
+            naive24, forecast, ...}.
+        low_price: Prices below this value (UAH/MWh) count as near-zero.
+        h: Use only forecasts up to this many hours ahead (24 = the 1-day forecast).
+    Returns:
+        Table with one row per month.
+    Example:
+        MONTHLY = monthly_skill(RESULTS, low_price=100.0, h=24)
+    """
     rows = []
     for yr, res in results.items():
         d = res[res["step"] <= h].assign(month=lambda t: t["timestamp"].dt.to_period("M"))
@@ -1014,8 +1823,19 @@ def monthly_skill(results, low_price=100.0, h=24):
     return pd.DataFrame(rows).set_index("month")
 
 
-def hourly_skill(results, h=24, months=None):
-    """Gain of the final model over naive 24 (%) by hour of the day, one column per year."""
+def hourly_skill(results: Results, h: int = 24, months: Sequence[int] | None = None) -> pd.DataFrame:
+    """Gain of the final model over naive 24 (%) by hour of the day, one column per year.
+
+    Args:
+        results: Backtest tables of the final method: {year: table with origin, step, timestamp, y_true,
+            naive24, forecast, ...}.
+        h: Use only forecasts up to this many hours ahead (24 = the 1-day forecast).
+        months: Use only these calendar months (1 - 12); None = all months.
+    Returns:
+        Table: hour (rows) x years (columns).
+    Example:
+        HOURLY = hourly_skill(RESULTS, h=24, months=range(1, 12))
+    """
     out = {}
     for yr, res in results.items():
         d = res[_months_mask(res, months) & (res["step"] <= h)]
@@ -1025,16 +1845,37 @@ def hourly_skill(results, h=24, months=None):
     return pd.DataFrame(out)
 
 
-def to_forecast_table(res, model_name, h=24, col="forecast"):
-    """The forecasts in column `col` up to `h` hours ahead in the layout of weekly_plots / monthly_hourly_quality."""
+def to_forecast_table(res: pd.DataFrame, model_name: str, h: int = 24, col: str = "forecast") -> pd.DataFrame:
+    """The forecasts in column `col` up to `h` hours ahead in the layout of weekly_plots / monthly_hourly_quality.
+
+    Args:
+        res: Backtest table.
+        model_name: Name written to the model column.
+        h: Hours ahead.
+        col: Forecast column to use.
+    Returns:
+        Table with origin, step, timestamp, y_true, y_pred, model.
+    Example:
+        final_new = to_forecast_table(RES_SW[2026], "final model + corrections", h=24, col="forecast_switch")
+    """
     d = res[res["step"] <= h][["origin", "step", "timestamp", "y_true", col]].rename(columns={col: "y_pred"})
     return d.assign(model=model_name)
 
 
-def next_day_forecast(y, cfg, horizon=24, folder="forecasts"):
-    """Forecast after the last day in the data: the models are trained on ALL complete days (the LSTM from scratch,
-    then fine-tuned, as at the start of a backtest year) and forecast `horizon` hours from 00:00 of the next day.
-    Returns the forecast table (step, final forecast, ensemble, rule flag, members) and saves it as a csv."""
+def next_day_forecast(y: pd.Series, cfg: Config, horizon: int = 24, folder: str | Path = "forecasts") -> pd.DataFrame:
+    """Forecast after the last day in the data: the models are trained on ALL complete days and forecast
+    `horizon` hours from 00:00 of the next day. The table is also saved as a csv.
+
+    Args:
+        y: Regular hourly price series (pandas Series with a DatetimeIndex).
+        cfg: The frozen final method, as read by load_config (members, combine rule, rule /3 settings, ...).
+        horizon: Hours ahead (at most cfg["h_max"]).
+        folder: Folder of the csv file.
+    Returns:
+        Forecast table (step, final forecast, ensemble, rule flag, members).
+    Example:
+        NEXT = next_day_forecast(y, cfg, horizon=24, folder="forecasts")     # -> forecasts/forecast_20261201.csv
+    """
     y = complete_days(y).asfreq("h")
     t0 = time.time()
     models = train_models(y, cfg)
@@ -1058,19 +1899,40 @@ def next_day_forecast(y, cfg, horizon=24, folder="forecasts"):
 # Switch to naive 24 after a bad period (4_2026_testing.ipynb)
 # ====================================================================================================
 
-def daily_errors(results, h=24):
-    """1-day MAE of the final forecast and of naive 24 for every forecast day of all years (one table, in time order)."""
+def daily_errors(results: Results, h: int = 24) -> pd.DataFrame:
+    """1-day MAE of the final forecast (ef) and of naive 24 (en) for every forecast day of all years, in time order.
+
+    Args:
+        results: Backtest tables of the final method: {year: table with origin, step, timestamp, y_true,
+            naive24, forecast, ...}.
+        h: Use only forecasts up to this many hours ahead (24 = the 1-day forecast).
+    Returns:
+        Table: origin -> ef, en.
+    Example:
+        daily_errors(RESULTS, h=24).tail(28)     # the last 4 weeks: daily MAE of the final model and naive 24
+    """
     d = pd.concat(results.values())
     d = d[d["step"] <= h]
     return d.assign(ef=(d["forecast"] - d["y_true"]).abs(), en=(d["naive24"] - d["y_true"]).abs()) \
             .groupby("origin")[["ef", "en"]].mean().sort_index()
 
 
-def apply_switch(results, n_days=28, margin=0.0, h=24):
-    """The backtests with the switch: column naive_switch (per row) and forecast_switch = naive 24 on switched days
-    for the first `h` hours (no previous-day rule on naive 24, it does not help there), otherwise the final forecast.
-    Rule: over the previous `n_days` forecast days (all known at 00:00, the years are joined so January sees December),
-    the 1-day MAE of the final forecast was higher than that of naive 24 by more than `margin` (0.05 = 5 %)."""
+def apply_switch(results: Results, n_days: int = 28, margin: float = 0.0, h: int = 24) -> Results:
+    """The backtests with the switch: on switched days the first `h` hours are forecast with naive 24.
+    Rule: over the previous `n_days` forecast days (all known at 00:00; the years are joined so January sees
+    December) the MAE of the final forecast was higher than that of naive 24 by more than `margin`.
+
+    Args:
+        results: Backtest tables of the final method: {year: table with origin, step, timestamp, y_true,
+            naive24, forecast, ...}.
+        n_days: Length of the window, in forecast days.
+        margin: Required excess (0.05 = 5 %).
+        h: Use only forecasts up to this many hours ahead (24 = the 1-day forecast).
+    Returns:
+        New tables with the columns naive_switch and forecast_switch.
+    Example:
+        RES_SW = apply_switch(RES_EV, n_days=28, margin=0.05, h=24)
+    """
     roll = daily_errors(results, h).rolling(n_days, min_periods=n_days).mean().shift(1)   # only days before the origin
     sw = roll["ef"] > roll["en"] * (1 + margin)
     out = {}
@@ -1082,14 +1944,29 @@ def apply_switch(results, n_days=28, margin=0.0, h=24):
     return out
 
 
-def switch_grid(results, n_list=(7, 14, 28), margins=(0.0, 0.05), h=24, months=None):
-    """1-day gain over naive 24 (%) of the final model with the switch, for every window and margin, per year,
-    and the share of switched days. The first row is the final model without the switch."""
+def switch_grid(results: Results, n_list: Sequence[int] = (7, 14, 28), margins: Sequence[float] = (0.0, 0.05),
+                h: int = 24, months: Sequence[int] | None = None) -> pd.DataFrame:
+    """1-day gain over naive 24 (%) with the switch, for every window and margin, per year, and the share of
+    switched days. The first row is the final model without the switch.
+
+    Args:
+        results: Backtest tables of the final method: {year: table with origin, step, timestamp, y_true,
+            naive24, forecast, ...}.
+        n_list: Windows to try, in days.
+        margins: Margins to try.
+        h: Use only forecasts up to this many hours ahead (24 = the 1-day forecast).
+        months: Use only these calendar months (1 - 12); None = all months.
+    Returns:
+        Table with rows (window, margin).
+    Example:
+        GRID = switch_grid(RES_EV, n_list=(7, 14, 28), margins=(0.0, 0.05), h=24)
+    """
     rows = []
-    for n, m in [(None, None)] + [(n, m) for n in n_list for m in margins]:
+    variants: list[tuple[int | None, float]] = [(None, 0.0)] + [(n, m) for n in n_list for m in margins]   # None = no switch
+    for n, m in variants:
         res = results if n is None else apply_switch(results, n, m, h)
         col = "forecast" if n is None else "forecast_switch"
-        row = {"window, days": "no switch" if n is None else n, "margin, %": "" if n is None else round(100 * m)}
+        row: dict[str, Any] = {"window, days": "no switch" if n is None else n, "margin, %": "" if n is None else round(100 * m)}
         for yr, r in res.items():
             d = r[_months_mask(r, months) & (r["step"] <= h)]
             row[f"{yr} gain, %"] = 100 * (1 - (d[col] - d["y_true"]).abs().mean() / (d["naive24"] - d["y_true"]).abs().mean())
@@ -1098,16 +1975,38 @@ def switch_grid(results, n_list=(7, 14, 28), margins=(0.0, 0.05), h=24, months=N
     return pd.DataFrame(rows).set_index(["window, days", "margin, %"])
 
 
-def switch_now(results, n_days=28, margin=0.0, h=24):
-    """Is the switch on for the day after the last backtest day? (uses the last `n_days` forecast days)"""
+def switch_now(results: Results, n_days: int = 28, margin: float = 0.0, h: int = 24) -> bool:
+    """Is the switch on for the day after the last backtest day?
+
+    Args:
+        results: Backtest tables of the final method: {year: table with origin, step, timestamp, y_true,
+            naive24, forecast, ...}.
+        n_days: Length of the window, in forecast days.
+        margin: Required excess (0.05 = 5 %).
+        h: Use only forecasts up to this many hours ahead (24 = the 1-day forecast).
+    Returns:
+        True = forecast the next day with naive 24.
+    Example:
+        switch_now(RES_EV, n_days=28, margin=0.05)     # -> True / False for the next day
+    """
     e = daily_errors(results, h).tail(n_days)
     return bool(len(e) == n_days and e["ef"].mean() > e["en"].mean() * (1 + margin))
 
 
-def apply_hours_naive(results, hours=(19, 20, 21, 22, 23), h=24):
+def apply_hours_naive(results: Results, hours: Sequence[int] = (19, 20, 21, 22, 23), h: int = 24) -> Results:
     """Naive 24 instead of the final forecast at the given hours of the day, in the first `h` hours of every forecast.
-    The final forecast before this change is kept in column forecast_model; column hours_naive marks the changed rows.
-    Returns new tables with the changed `forecast`, so every other function (skill tables, switch) works on them."""
+    The forecast before this change is kept in column forecast_model; hours_naive marks the changed rows.
+
+    Args:
+        results: Backtest tables of the final method: {year: table with origin, step, timestamp, y_true,
+            naive24, forecast, ...}.
+        hours: Hours of the day (0 - 23) forecast with naive 24.
+        h: Use only forecasts up to this many hours ahead (24 = the 1-day forecast).
+    Returns:
+        New tables with the changed `forecast`, so every other function (skill tables, switch) works on them.
+    Example:
+        RES_EV = apply_hours_naive(RESULTS, hours=(19, 20, 21, 22, 23), h=24)
+    """
     out = {}
     for yr, res in results.items():
         r = res.copy()
