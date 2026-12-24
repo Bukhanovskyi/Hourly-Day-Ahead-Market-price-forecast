@@ -44,8 +44,8 @@
  "low_price": 100.0,
  "divisor": 3,
  "backtests": {
-  "2024": "predictions/prevday_rule/validation_2024_{slug}.csv.gz",
-  "2025": "predictions/prevday_rule/test_2025_{slug}.csv.gz"
+  "2024": "predictions/final_model_2024.csv.gz",
+  "2025": "predictions/final_model_2025.csv.gz"
  },
  "data": {
   "path": "prices.csv",
