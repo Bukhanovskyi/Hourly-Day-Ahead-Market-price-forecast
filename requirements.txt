@@ -1,0 +1,25 @@
+# Python 3.11, CPU only
+# pip install -r requirements.txt
+
+# data and plots
+numpy
+pandas==1.5.3
+scipy
+matplotlib==3.10.8
+tqdm
+
+# statistics and machine learning
+statsmodels
+scikit-learn
+xgboost
+hyperopt
+
+# time-series models (Darts with PyTorch Lightning for the LSTM, Prophet)
+darts
+torch==2.2.2
+pytorch-lightning
+prophet
+
+# notebooks
+jupyter
+ipykernel==7.2.0
