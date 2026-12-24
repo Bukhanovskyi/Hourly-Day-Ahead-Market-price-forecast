@@ -18,17 +18,24 @@ The project is a time-series study:
 ├── 4_2026_testing.ipynb        # part 4, Steps 12 – 21: the frozen model on 2026, rules 2 – 3, next-day forecast
 ├── func.py                     # functions used by all notebooks
 ├── final_config.json           # the frozen final model (written in Step 11)
-└── prices.csv                  # hourly DAM prices
+├── prices.csv                  # hourly DAM prices
+└── predictions/
+    ├── final_model_2024.csv.gz # backtest of the final model, 2024 (Step 10)
+    ├── final_model_2025.csv.gz # backtest of the final model, 2025 (Step 10)
+    ├── metrics_all_models.csv  # metrics of all models, 2024 and 2025
+    ├── weekly_plots_2024.pdf   # weekly views, 2024
+    └── weekly_plots_2025.pdf   # weekly views, 2025
 ```
 
 Each part ends with a short conclusion. Run the notebooks in order: each one uses what the previous one saved.
 
+**Run only part 4:** the files in `predictions/` and `final_config.json` are enough. Part 4 first reproduces the two saved backtests (2024, 2025), then tests the frozen model on 2026.
+
+**Files created when you run the notebooks** (not in the repository):
+
 | Written by | Files | Used for |
 |---|---|---|
 | part 2 | `predictions/state_models.pkl.gz` | handing the models and results over to part 3 |
-| part 3 | `predictions/metrics_all_models.csv` | metrics of all models, 2024 and 2025 |
-| part 3 | `predictions/final_model_2024.csv.gz`, `final_model_2025.csv.gz` | forecasts of the final model, with and without rule 1 |
-| part 3 | `predictions/weekly_plots_2024.pdf`, `weekly_plots_2025.pdf` | weekly views |
 | part 4 | `predictions/yearly/` | yearly backtests of the frozen model and the weekly view of 2026 |
 | part 4 | `forecasts/forecast_YYYYMMDD.csv` | forecast for the day after the last date in the data |
 
